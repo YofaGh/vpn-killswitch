@@ -669,9 +669,27 @@ fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error:
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    let instance::Instance::First(show_signal) = instance::claim() else {
+    let args: Vec<String> = std::env::args().collect();
+    let updated = args.iter().any(|a| a == "--updated");
+    // Consumed by the update thread as its initial `quiet` value.
+    let _later = args.iter().any(|a| a == "--update-later");
+    let mut claimed = instance::claim();
+    if updated {
+        // The old copy is still quitting and holds the name: retry for up to 10 s.
+        for _ in 0..50 {
+            if matches!(claimed, instance::Instance::First(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            claimed = instance::claim();
+        }
+    }
+    let instance::Instance::First(show_signal) = claimed else {
         return Ok(()); // the running copy shows its window
     };
+    if let Ok(exe) = std::env::current_exe() {
+        update::remove_old(&exe);
+    }
     let ui = AppWindow::new()?;
     let cfg = config::load(&config::config_path()).unwrap_or_else(|e| {
         SAVE_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);

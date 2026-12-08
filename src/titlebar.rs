@@ -1,6 +1,9 @@
 //! Window chrome for the frameless window: the app draws its own title bar, Windows
 //! still draws the border, rounded corners and shadow; this sets their colours.
 
+// The colour helpers only feed Windows' DWM; elsewhere only the tests use them.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// Win32 COLORREF is 0x00BBGGRR.
 pub fn colorref(r: u8, g: u8, b: u8) -> u32 {
     u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16
@@ -18,8 +21,15 @@ pub fn hairline(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> (u8, u8, u8) {
     (mix(bg.0, fg.0), mix(bg.1, fg.1), mix(bg.2, fg.2))
 }
 
+/// Other systems draw their own frame (or none): nothing to blend.
+#[cfg(not(windows))]
+pub fn blend(_window: &slint::Window, _bg: slint::Color, _fg: slint::Color) -> bool {
+    true
+}
+
 /// Dark mode, rounded corners and a hairline border in the app's colours.
 /// Returns false if the native window doesn't exist yet (try again later).
+#[cfg(windows)]
 pub fn blend(window: &slint::Window, bg: slint::Color, fg: slint::Color) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{

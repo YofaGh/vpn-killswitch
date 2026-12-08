@@ -2,8 +2,35 @@ use std::collections::HashMap;
 
 use crate::config::Program;
 
-/// Windows processes no entry may match: killing them breaks the desktop or the session.
+/// System processes no entry may match: killing them breaks the desktop or the session.
+/// Windows and Linux names share one list, so a settings file means the same on both.
 const PROTECTED: &[&str] = &[
+    // Linux
+    "systemd",
+    "init",
+    "kthreadd",
+    "Xorg",
+    "Xwayland",
+    "gnome-shell",
+    "gnome-session-binary",
+    "kwin_x11",
+    "kwin_wayland",
+    "plasmashell",
+    "ksmserver",
+    "sddm",
+    "gdm",
+    "gdm3",
+    "lightdm",
+    "dbus-daemon",
+    "dbus-broker",
+    "sshd",
+    "pipewire",
+    "wireplumber",
+    "pulseaudio",
+    "NetworkManager",
+    "systemd-logind",
+    "polkitd",
+    // Windows
     "System",
     "explorer.exe",
     "svchost.exe",
@@ -78,7 +105,7 @@ pub fn validate(entry: &str) -> Result<(), String> {
     }
     if let Some(hit) = PROTECTED.iter().find(|p| name_matches(p, entry)) {
         return Err(format!(
-            "\"{entry}\" would also kill {hit}, a Windows process"
+            "\"{entry}\" would also kill {hit}, a system process"
         ));
     }
     Ok(())
@@ -92,6 +119,18 @@ pub struct Proc {
     /// Seconds since 1970; tells a real child from one whose parent's PID was reused.
     pub start: u64,
     pub name: String,
+    /// Linux cuts `name` to 15 characters; this is the full one when it was cut.
+    pub long_name: Option<String>,
+}
+
+/// The full program name when Linux cut `comm` to 15 characters: the file name of the
+/// command's first word, if it starts with `comm`.
+pub fn long_name(comm: &str, cmd0: Option<&str>) -> Option<String> {
+    if comm.chars().count() != 15 {
+        return None;
+    }
+    let base = std::path::Path::new(cmd0?).file_name()?.to_str()?;
+    (base != comm && base.starts_with(comm)).then(|| base.to_string())
 }
 
 /// PIDs `program` would kill right now (ignores `enabled`). Never includes `me`.
@@ -101,7 +140,12 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
     }
     let mut found: Vec<&Proc> = procs
         .iter()
-        .filter(|p| name_matches(&p.name, &program.name))
+        .filter(|p| {
+            name_matches(&p.name, &program.name)
+                || p.long_name
+                    .as_deref()
+                    .is_some_and(|n| name_matches(n, &program.name))
+        })
         .collect();
     if program.children {
         let mut kids: HashMap<u32, Vec<&Proc>> = HashMap::new();
@@ -139,15 +183,24 @@ pub fn snapshot(sys: &mut sysinfo::System) -> Vec<Proc> {
     sys.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
         true,
+        // Linux needs the command line for names cut to 15 characters.
+        #[cfg(target_os = "linux")]
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+        #[cfg(not(target_os = "linux"))]
         sysinfo::ProcessRefreshKind::nothing(),
     );
     sys.processes()
         .values()
-        .map(|p| Proc {
-            pid: p.pid().as_u32(),
-            parent: p.parent().map(|pp| pp.as_u32()),
-            start: p.start_time(),
-            name: p.name().to_string_lossy().into_owned(),
+        .map(|p| {
+            let name = p.name().to_string_lossy().into_owned();
+            let cmd0 = p.cmd().first().map(|c| c.to_string_lossy().into_owned());
+            Proc {
+                pid: p.pid().as_u32(),
+                parent: p.parent().map(|pp| pp.as_u32()),
+                start: p.start_time(),
+                long_name: long_name(&name, cmd0.as_deref()),
+                name,
+            }
         })
         .collect()
 }
@@ -219,12 +272,47 @@ mod tests {
         assert!(!m("abc.exe", "abc*abc"));
     }
     #[test]
+    fn linux_desktop_processes_protected() {
+        for entry in [
+            "systemd",
+            "gnome-shell",
+            "*plasma*",
+            "Xwayland",
+            "kwin_wayland",
+            "sshd",
+        ] {
+            assert!(validate(entry).is_err(), "{entry}");
+        }
+        assert!(validate("telegram-desktop").is_ok());
+    }
+
+    #[test]
+    fn full_name_used_when_kernel_name_is_cut() {
+        // Linux keeps only 15 characters of a process name; the command line has the rest.
+        assert_eq!(
+            long_name("telegram-deskto", Some("/usr/bin/telegram-desktop")).as_deref(),
+            Some("telegram-desktop")
+        );
+        assert_eq!(long_name("bash", Some("/usr/bin/bash")), None);
+        assert_eq!(long_name("telegram-deskto", Some("/usr/bin/other")), None);
+        assert_eq!(long_name("telegram-deskto", None), None);
+        let p = Proc {
+            pid: 5,
+            parent: None,
+            start: 1,
+            name: "telegram-deskto".into(),
+            long_name: Some("telegram-desktop".into()),
+        };
+        assert_eq!(targets(&[p], &Program::new("telegram-desktop"), 1), vec![5]);
+    }
+
+    #[test]
     fn broad_or_system_entries_rejected() {
         assert!(validate("*telegram*").is_ok());
         assert!(validate("telegram.exe").is_ok());
         assert!(validate("  ").is_err());
         assert!(validate("*e*").unwrap_err().contains("too broad"));
-        assert!(validate("*exe*").unwrap_err().contains("Windows process"));
+        assert!(validate("*exe*").unwrap_err().contains("system process"));
         assert!(validate("*.exe").is_err());
         assert!(validate("*host*").is_err());
         assert!(validate("Explorer").unwrap_err().contains("explorer.exe"));
@@ -236,6 +324,7 @@ mod tests {
             parent: Some(parent),
             start,
             name: name.into(),
+            long_name: None,
         }
     }
     fn prog(name: &str, children: bool) -> Program {

@@ -282,10 +282,43 @@ fn leak_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mps
     }
 }
 
+#[cfg(windows)]
 fn now_hms() -> String {
     let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(not(windows))]
+fn now_hms() -> String {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut t: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&now, &mut t) };
+    format!("{:02}:{:02}:{:02}", t.tm_hour, t.tm_min, t.tm_sec)
+}
+
+/// Set once the tray icon is up and something shows it. Without it, close minimizes
+/// instead of hiding, so protection never runs with no way back to the window.
+static TRAY_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Linux: is a tray host (StatusNotifierWatcher) running? Stock GNOME has none without
+/// the AppIndicator extension, and the icon would silently go nowhere.
+#[cfg(target_os = "linux")]
+fn tray_host_present() -> bool {
+    std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            "org.kde.StatusNotifierWatcher",
+        ])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("true"))
 }
 
 /// "killed a, b; could not kill c", or `None` when nothing matched.
@@ -575,9 +608,15 @@ fn wire_window_controls(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_toggle_maximize(move || toggle_maximize(&w.unwrap()));
     // Close hides to the tray, like the native close did; protection keeps running.
+    // With no tray it minimizes instead, so the window can always be found again.
     let w = ui.as_weak();
     ui.on_close_window(move || {
-        let _ = w.unwrap().hide();
+        let ui = w.unwrap();
+        if TRAY_OK.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = ui.hide();
+        } else {
+            ui.window().set_minimized(true);
+        }
     });
 }
 
@@ -980,8 +1019,19 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Without a tray the window is the only way back in, so keep going but say so.
     match build_tray(&ui) {
-        Ok(tray) => TRAY.with(|t| *t.borrow_mut() = Some(tray)),
-        Err(e) => ui.set_message(format!("Tray icon failed: {e}").into()),
+        Ok(tray) => {
+            TRAY.with(|t| *t.borrow_mut() = Some(tray));
+            #[cfg(target_os = "linux")]
+            let shown = tray_host_present();
+            #[cfg(not(target_os = "linux"))]
+            let shown = true;
+            if shown {
+                TRAY_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                ui.set_message("No tray on this desktop: close minimizes instead".into());
+            }
+        }
+        Err(e) => ui.set_message(format!("Tray icon failed: {e}. Close minimizes instead").into()),
     }
 
     // Closing the window only hides it; the loop (and protection) runs until tray Quit.

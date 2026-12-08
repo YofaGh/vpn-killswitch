@@ -98,11 +98,21 @@ impl From<ProgramFile> for Program {
     }
 }
 
+/// The folder that holds per-user settings: `%APPDATA%` on Windows, the XDG config
+/// folder (usually `~/.config`) on Linux, else the current folder.
+pub fn config_base(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let set = |k: &str| get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    #[cfg(windows)]
+    let base = set("APPDATA");
+    #[cfg(not(windows))]
+    let base = set("XDG_CONFIG_HOME").or_else(|| set("HOME").map(|h| h.join(".config")));
+    base.unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("vpn-killswitch").join("config.json")
+    config_base(|k| std::env::var_os(k))
+        .join("vpn-killswitch")
+        .join("config.json")
 }
 
 /// Missing file -> empty config. Damaged file is set aside as `<name>.bad`.
@@ -141,6 +151,35 @@ pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_folder_per_platform() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        #[cfg(windows)]
+        assert_eq!(
+            config_base(env(&[("APPDATA", r"C:\Users\a\AppData\Roaming")])),
+            PathBuf::from(r"C:\Users\a\AppData\Roaming")
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                config_base(env(&[("XDG_CONFIG_HOME", "/x/cfg"), ("HOME", "/home/a")])),
+                PathBuf::from("/x/cfg")
+            );
+            assert_eq!(
+                config_base(env(&[("HOME", "/home/a")])),
+                PathBuf::from("/home/a/.config")
+            );
+        }
+        assert_eq!(config_base(env(&[])), PathBuf::from("."));
+    }
 
     #[test]
     fn load_missing_returns_default() {

@@ -7,9 +7,20 @@ on:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bin: VPNKillSwitch.exe
+          - os: ubuntu-latest
+            bin: VPNKillSwitch
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Linux build packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -20,5 +31,5 @@ jobs:
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: VPNKillSwitch
-          path: target/release/VPNKillSwitch.exe
+          name: VPNKillSwitch-${{ runner.os }}
+          path: target/release/${{ matrix.bin }}

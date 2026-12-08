@@ -15,12 +15,21 @@ path = "src/main.rs"
 raw-window-handle = "0.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
 sysinfo = "0.40.5"
-tray-icon = "0.28.0"
 ureq = { version = "3.6.0", features = ["socks-proxy"] }
+
+[target.'cfg(windows)'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
+tray-icon = "0.28.0"
 windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Dwm"] }
 winreg = "0.56.0"
+
+# Linux: X11-only winit, so Wayland desktops run it through XWayland (pin on top works),
+# and the D-Bus tray backend, which needs no GTK.
+[target.'cfg(target_os = "linux")'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit-x11", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+libc = "0.2"
 
 [build-dependencies]
 slint-build = "1.19.1"

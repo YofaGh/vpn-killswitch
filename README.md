@@ -5,12 +5,12 @@
 <p align="center">
   <a href="https://github.com/YofaGh/vpn-killswitch/actions/workflows/ci.yml"><img src="https://github.com/YofaGh/vpn-killswitch/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/YofaGh/vpn-killswitch/releases/latest"><img src="https://img.shields.io/github/v/release/YofaGh/vpn-killswitch?color=2e9d4d" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2011-0078d4" alt="Windows 11">
+  <img src="https://img.shields.io/badge/platform-Windows%2011%20%7C%20Linux-0078d4" alt="Windows 11 and Linux">
   <img src="https://img.shields.io/badge/made%20with-Rust%20%2B%20Slint-dea584" alt="Rust and Slint">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/YofaGh/vpn-killswitch?color=blue" alt="Apache 2.0 license"></a>
 </p>
 
-A small Windows tray app that watches your public IP. When it isn't one of your VPN's exit IPs (the VPN dropped, the tunnel died, the proxy got switched off), it closes the programs you chose **before they keep talking on your real connection**.
+A small tray app for Windows and Linux that watches your public IP. When it isn't one of your VPN's exit IPs (the VPN dropped, the tunnel died, the proxy got switched off), it closes the programs you chose **before they keep talking on your real connection**.
 
 It works with any VPN client, including v2rayN and Happ in TUN or system-proxy mode, because it checks the same thing you'd check on [ipleak.net](https://ipleak.net): the IP the world sees.
 
@@ -27,8 +27,8 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Fails closed.** If the IP can't be checked twice in a row, that counts as "VPN off".
 - **Patterns.** `telegram.exe` matches exactly; `tele*` starts with, `*gram` ends with, `*telegram*` contains. Case doesn't matter, and `.exe` is optional.
 - **Whole process trees.** Tick *children* to also kill everything a program started.
-- **Safe by design.** Patterns need at least 3 letters, nothing can match core Windows processes (Explorer, svchost, …), and the app never kills itself. Each row shows how many processes it would kill *right now*.
-- **DNS leak check** (Settings, opt-in). Every 30 seconds it runs ipleak.net's DNS test the way Windows resolves names. If a DNS server belongs to a provider you didn't trust, that's a leak and the programs are killed. Trust your VPN's DNS providers with one click while the VPN is on; they're matched by network (AS number), so providers that rotate server IPs don't cause false alarms.
+- **Safe by design.** Patterns need at least 3 letters, nothing can match core system processes (Explorer, svchost, systemd, gnome-shell, plasmashell, …), and the app never kills itself. Each row shows how many processes it would kill *right now*.
+- **DNS leak check** (Settings, opt-in). Every 30 seconds it runs ipleak.net's DNS test the way your system resolves names. If a DNS server belongs to a provider you didn't trust, that's a leak and the programs are killed. Trust your VPN's DNS providers with one click while the VPN is on; they're matched by network (AS number), so providers that rotate server IPs don't cause false alarms.
 - **IPv6 leak check** (Settings, opt-in). The IP check is IPv4-only, so every 30 seconds the app also tries to reach `ipv6.ipleak.net` directly. If IPv6 works and comes from a different provider than your VPN's IPv4 exit, your real IPv6 is leaking and the programs are killed. No IPv6 at all counts as safe.
 - **Protection switch** to pause killing while still watching, plus an on/off switch per program.
 - **Log** of kills, VPN drops and reconnects, and your changes.
@@ -37,9 +37,17 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 
 ## Download
 
-Get `VPNKillSwitch.exe` from the [latest release](https://github.com/YofaGh/vpn-killswitch/releases/latest) and run it. It's portable: put it anywhere.
+From the [latest release](https://github.com/YofaGh/vpn-killswitch/releases/latest):
 
-> Windows SmartScreen may warn about an unsigned app. Choose **More info → Run anyway**, or build it yourself (below).
+- **Windows:** `VPNKillSwitch.exe`. Run it; it's portable, put it anywhere. SmartScreen may warn about an unsigned app: choose **More info → Run anyway**, or build it yourself (below).
+- **Linux** (x86-64, GNOME or KDE, X11 or Wayland): `VPNKillSwitch`. Make it executable with `chmod +x VPNKillSwitch` and run it.
+
+### Linux notes
+
+- **Tray.** KDE shows the tray icon as is. GNOME needs the AppIndicator extension (Ubuntu has it on by default). Without a tray, closing the window minimizes it instead of hiding it, so protection never runs out of sight.
+- **Wayland** desktops run the window through XWayland, so **pin on top** works everywhere. On fractional scaling it can look slightly soft.
+- **Proxy.** The check follows `https_proxy`, `http_proxy` and `all_proxy`, then GNOME's manual proxy, then KDE's.
+- **Process names.** Use the name you see in `ps` or the system monitor, e.g. `telegram-desktop`. Patterns and `.exe` work the same, so one list fits both systems.
 
 ## Quick start
 
@@ -65,23 +73,23 @@ You can also type an IP. The app only accepts it when it's the IP you have right
 | DNS or IPv6 test fails | 🟡 Warning only, never kills |
 | Protection switched off | ⚪ "Paused": still shows the IP, never kills |
 
-The IP is looked up over IPv4 at `ipv4.ipleak.net`, with `api.ipify.org` as a fallback. When Windows has a system proxy enabled (v2rayN's proxy mode), the check goes through that proxy, the same way your browser does.
+The IP is looked up over IPv4 at `ipv4.ipleak.net`, with `api.ipify.org` as a fallback. When the system has a proxy set (v2rayN's proxy mode, or a manual proxy on Linux), the check goes through that proxy, the same way your browser does.
 
 **Limits worth knowing:** killing a process is not a firewall. A program can leak for up to about 3 seconds before it's closed. Programs running as administrator can't be killed unless you run this app as administrator too; the log shows "could not kill" when that happens.
 
 ## Settings
 
-Saved to `%APPDATA%\vpn-killswitch\config.json` after every change. A damaged file is set aside as `config.json.bad` instead of being overwritten.
+Saved to `%APPDATA%\vpn-killswitch\config.json` on Windows, or `~/.config/vpn-killswitch/config.json` on Linux, after every change. A damaged file is set aside as `config.json.bad` instead of being overwritten.
 
 ## Build from source
 
-Needs [Rust](https://rustup.rs) (stable) on Windows.
+Needs [Rust](https://rustup.rs) (stable). On Linux also install the fontconfig headers, e.g. `sudo apt install libfontconfig1-dev pkg-config` on Ubuntu or Debian.
 
 ```powershell
 git clone https://github.com/YofaGh/vpn-killswitch
 cd vpn-killswitch
 cargo test
-cargo build --release   # target\release\VPNKillSwitch.exe
+cargo build --release   # target/release/VPNKillSwitch(.exe)
 ```
 
 ## Releasing
@@ -93,7 +101,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-GitHub Actions runs the tests, builds `VPNKillSwitch.exe`, and publishes a release with the exe and its SHA-256 checksum. Every push and pull request also runs formatting, clippy, the tests, and a release build.
+GitHub Actions runs the tests, builds `VPNKillSwitch.exe` on Windows and `VPNKillSwitch` on Linux, and publishes a release with both and their SHA-256 checksums. Every push and pull request also runs formatting, clippy, the tests, and a release build on both systems.
 
 ## License
 

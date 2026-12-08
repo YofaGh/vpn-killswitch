@@ -68,6 +68,7 @@ component IconButton inherits Rectangle {
     in property <string> label;
     in property <length> size: 28px;
     in property <bool> outlined;
+    in property <bool> enabled: true;
     callback clicked;
     width: size;
     height: size;
@@ -82,9 +83,12 @@ component IconButton inherits Rectangle {
         text: glyph;
         font-family: Icons.font;
         font-size: 12px;
-        color: ta.has-hover ? Ink.primary : Ink.secondary;
+        color: !enabled ? Palette.foreground.with-alpha(0.25) : ta.has-hover ? Ink.primary : Ink.secondary;
     }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
 }
 
 // Compact outlined text button, same height as the inputs.
@@ -130,13 +134,13 @@ component SectionLabel inherits Text {
     color: Ink.secondary;
 }
 
-// Label on the left, number field on the right, for the Timing section.
-// A setting with − and + buttons. No mouse-wheel handling, so scrolling the page never changes it.
+// A Timing setting: label on the left, − value + on the right. No mouse-wheel handling, so scrolling the page never changes it.
 component TimingRow inherits HorizontalLayout {
     in property <string> title;
     in property <int> minimum;
     in property <int> maximum;
     in property <int> step: 1;
+    in property <string> unit;
     in-out property <int> value;
     callback edited(int);
     spacing: 12px;
@@ -157,13 +161,14 @@ component TimingRow inherits HorizontalLayout {
         IconButton {
             glyph: Icons.minus;
             label: "Decrease " + title;
+            enabled: value > minimum;
             outlined: true;
             size: 32px;
             clicked => { change(-step); }
         }
         Text {
-            text: value;
-            width: 48px;
+            text: unit == "" ? value : value + " " + unit;
+            width: 56px;
             font-size: 14px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -173,6 +178,7 @@ component TimingRow inherits HorizontalLayout {
         IconButton {
             glyph: Icons.add;
             label: "Increase " + title;
+            enabled: value < maximum;
             outlined: true;
             size: 32px;
             clicked => { change(step); }
@@ -756,14 +762,16 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         SectionLabel { text: "Timing"; }
                         TimingRow {
-                            title: "Check IP every (s)";
+                            title: "Check IP every";
+                            unit: "s";
                             minimum: 1;
                             maximum: 60;
                             value <=> root.check-secs;
                             edited(v) => { set-timing("check", v); }
                         }
                         TimingRow {
-                            title: "IP lookup timeout (s)";
+                            title: "IP lookup timeout";
+                            unit: "s";
                             minimum: 1;
                             maximum: 30;
                             value <=> root.lookup-timeout-secs;
@@ -777,7 +785,8 @@ export component AppWindow inherits Window {
                             edited(v) => { set-timing("fail-limit", v); }
                         }
                         TimingRow {
-                            title: "Leak checks every (s)";
+                            title: "Leak checks every";
+                            unit: "s";
                             minimum: 10;
                             maximum: 600;
                             step: 10;
@@ -785,7 +794,8 @@ export component AppWindow inherits Window {
                             edited(v) => { set-timing("leak", v); }
                         }
                         TimingRow {
-                            title: "Leak check timeout (s)";
+                            title: "Leak check timeout";
+                            unit: "s";
                             minimum: 1;
                             maximum: 30;
                             value <=> root.leak-timeout-secs;

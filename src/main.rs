@@ -2,6 +2,7 @@
 
 mod config;
 mod decide;
+mod kill;
 mod lookup;
 mod proxy;
 

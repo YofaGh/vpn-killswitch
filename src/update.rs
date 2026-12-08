@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// True only for release builds made by the project's CI (`VKS_OFFICIAL` set at compile time).
 pub const OFFICIAL: bool = option_env!("VKS_OFFICIAL").is_some();
@@ -163,9 +164,177 @@ pub fn remove_old(exe: &Path) {
     let _ = std::fs::remove_file(sibling(exe, ".old"));
 }
 
+const API_URL: &str = "https://api.github.com/repos/YofaGh/vpn-killswitch/releases/latest";
+const RELEASES_URL: &str = "https://github.com/YofaGh/vpn-killswitch/releases/latest";
+
+/// Agent routed explicitly through the system proxy (a broken proxy URL is an Err, never a
+/// silent direct connection). `global` is the whole-request timeout; downloads pass None.
+fn agent(global: Option<Duration>) -> Result<ureq::Agent, String> {
+    let proxy = match crate::proxy::system_proxy() {
+        Some(url) => Some(ureq::Proxy::new(&url).map_err(|e| format!("bad proxy {url}: {e}"))?),
+        None => None,
+    };
+    Ok(ureq::Agent::config_builder()
+        .timeout_global(global)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .proxy(proxy)
+        .build()
+        .into())
+}
+
+/// Latest release from the GitHub API.
+pub fn check() -> Result<Release, String> {
+    #[allow(unused_mut)]
+    let mut url = API_URL.to_string();
+    #[cfg(debug_assertions)]
+    if let Ok(over) = std::env::var("VKS_UPDATE_API") {
+        url = over;
+    }
+    let body = agent(Some(Duration::from_secs(15)))?
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    parse_release(&body).ok_or_else(|| "unexpected response".to_string())
+}
+
+/// `<config dir>/vpn-killswitch/update`.
+pub fn update_dir() -> PathBuf {
+    crate::config::config_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+        .join("update")
+}
+
+/// Download `asset` of `release` into `update_dir()/<tag>/`, checked against the release's
+/// `.sha256`. A copy that is already there and verifies is reused.
+pub fn fetch(release: &Release, asset: &str) -> Result<PathBuf, String> {
+    let dir = update_dir();
+    // The tag names a folder: refuse anything that could climb out of the update dir.
+    if release.tag.is_empty() || release.tag.contains(['/', '\\']) || release.tag.contains("..") {
+        return Err("bad release tag".into());
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if e.file_name() != release.tag.as_str() {
+                let p = e.path();
+                let _ = if p.is_dir() {
+                    std::fs::remove_dir_all(p)
+                } else {
+                    std::fs::remove_file(p)
+                };
+            }
+        }
+    }
+    let sum_name = format!("{asset}.sha256");
+    let asset_url = release
+        .url(asset)
+        .ok_or(format!("{asset} not in release"))?;
+    let sum_url = release
+        .url(&sum_name)
+        .ok_or(format!("{sum_name} not in release"))?;
+    let sum_text = agent(Some(Duration::from_secs(15)))?
+        .get(sum_url)
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let want = parse_sha256(&sum_text).ok_or("bad checksum file")?;
+
+    let folder = dir.join(&release.tag);
+    let target = folder.join(asset);
+    if verify(&target, &want) {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let part = folder.join(format!("{asset}.part"));
+    let download = || -> Result<(), String> {
+        let mut resp = agent(None)?
+            .get(asset_url)
+            .call()
+            .map_err(|e| e.to_string())?;
+        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        std::io::copy(&mut resp.body_mut().as_reader(), &mut file).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    if let Err(e) = download() {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    if !verify(&part, &want) {
+        let _ = std::fs::remove_file(&part);
+        return Err("checksum mismatch".into());
+    }
+    std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+/// Swap `new` in as `exe` and start it with `--updated`; puts the old one back if it
+/// cannot start. The caller quits on `Ok`.
+pub fn restart_into(exe: &Path, new: &Path) -> Result<(), String> {
+    replace_exe(exe, new).map_err(|e| e.to_string())?;
+    if let Err(e) = std::process::Command::new(exe).arg("--updated").spawn() {
+        let _ = undo_replace(exe);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Command line for `cmd`: run the installer, then start the app (the new one, or the old
+/// one with `--update-later` if the install failed or was cancelled).
+#[cfg(windows)]
+fn msi_cmdline(msi: &Path, exe: &Path) -> String {
+    let (msi, exe) = (msi.display(), exe.display());
+    format!(
+        r#"/c (msiexec /i "{msi}" /passive && start "" "{exe}") || start "" "{exe}" --update-later"#
+    )
+}
+
+/// Run the MSI in a detached `cmd`. The caller quits on `Ok`.
+#[cfg(windows)]
+pub fn launch_msi(msi: &Path, exe: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("cmd")
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .raw_arg(msi_cmdline(msi, exe))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Open the releases page in the default browser. Errors are ignored.
+pub fn open_releases_page() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd")
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .args(["/c", "start", "", RELEASES_URL])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(RELEASES_URL)
+        .spawn();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn msi_cmdline_exact() {
+        assert_eq!(
+            msi_cmdline(Path::new(r"C:\u\a.msi"), Path::new(r"C:\p\App.exe")),
+            r#"/c (msiexec /i "C:\u\a.msi" /passive && start "" "C:\p\App.exe") || start "" "C:\p\App.exe" --update-later"#
+        );
+    }
 
     #[test]
     fn versions() {

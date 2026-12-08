@@ -16,6 +16,8 @@ pub struct Config {
     /// Also kill when DNS lookups go to a provider not in `trusted_dns`.
     pub dns_check: bool,
     pub trusted_dns: Vec<Provider>,
+    /// Also kill when IPv6 reaches the internet through another provider than the VPN.
+    pub ipv6_check: bool,
 }
 
 /// A DNS provider, matched by its network (AS) number; the name is for display.
@@ -36,6 +38,7 @@ impl Default for Config {
             theme: "system".into(),
             dns_check: false,
             trusted_dns: Vec::new(),
+            ipv6_check: false,
         }
     }
 }
@@ -163,6 +166,7 @@ mod tests {
             pinned: true,
             theme: "light".into(),
             dns_check: true,
+            ipv6_check: true,
             trusted_dns: vec![Provider {
                 asn: 13335,
                 name: "Cloudflare, Inc.".into(),
@@ -227,7 +231,7 @@ mod tests {
         let path = dir.path().join("config.json");
         std::fs::write(&path, r#"{"whitelist":["1.2.3.4"],"theme":"dark"}"#).unwrap();
         let cfg = load(&path).unwrap();
-        assert!(!cfg.dns_check);
+        assert!(!cfg.dns_check && !cfg.ipv6_check);
         assert!(cfg.trusted_dns.is_empty());
     }
 

@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use crate::config::Provider;
 
+/// Result of a leak check (DNS or IPv6).
 #[derive(Debug, Clone, PartialEq)]
-pub enum DnsVerdict {
+pub enum LeakVerdict {
     /// Check off, nothing trusted yet, or no IP whitelist: never kills.
     Idle,
     Ok,
@@ -68,14 +69,14 @@ pub fn judge(
     active: bool,
     trusted: &[Provider],
     test: Result<Vec<(IpAddr, Provider)>, String>,
-    prev: &DnsVerdict,
-) -> DnsVerdict {
+    prev: &LeakVerdict,
+) -> LeakVerdict {
     if !active || trusted.is_empty() {
-        return DnsVerdict::Idle;
+        return LeakVerdict::Idle;
     }
     let failed = |why: String| match prev {
-        DnsVerdict::Leak { .. } => prev.clone(),
-        _ => DnsVerdict::Warn(why),
+        LeakVerdict::Leak { .. } => prev.clone(),
+        _ => LeakVerdict::Warn(why),
     };
     match test {
         Err(why) => failed(why),
@@ -83,20 +84,20 @@ pub fn judge(
         Ok(seen) => seen
             .into_iter()
             .find(|(_, p)| !trusted.iter().any(|t| t.asn == p.asn))
-            .map_or(DnsVerdict::Ok, |(ip, p)| DnsVerdict::Leak {
+            .map_or(LeakVerdict::Ok, |(ip, p)| LeakVerdict::Leak {
                 name: p.name,
                 ip,
             }),
     }
 }
 
-/// The DNS part of the status line.
-pub fn status_suffix(v: &DnsVerdict) -> Option<String> {
+/// One check's part of the status line, e.g. `DNS OK` or `IPv6 leak: <name> (<ip>)`.
+pub fn status_suffix(label: &str, v: &LeakVerdict) -> Option<String> {
     match v {
-        DnsVerdict::Idle => None,
-        DnsVerdict::Ok => Some("DNS OK".into()),
-        DnsVerdict::Warn(_) => Some("DNS check failed".into()),
-        DnsVerdict::Leak { name, ip } => Some(format!("DNS leak: {name} ({ip})")),
+        LeakVerdict::Idle => None,
+        LeakVerdict::Ok => Some(format!("{label} OK")),
+        LeakVerdict::Warn(_) => Some(format!("{label} check failed")),
+        LeakVerdict::Leak { name, ip } => Some(format!("{label} leak: {name} ({ip})")),
     }
 }
 
@@ -201,10 +202,10 @@ mod tests {
     fn judge_idle_cases() {
         let test = Ok(vec![(ip("1.1.1.1"), isp())]);
         assert_eq!(
-            judge(false, &[cf()], test.clone(), &DnsVerdict::Ok),
-            DnsVerdict::Idle
+            judge(false, &[cf()], test.clone(), &LeakVerdict::Ok),
+            LeakVerdict::Idle
         );
-        assert_eq!(judge(true, &[], test, &DnsVerdict::Ok), DnsVerdict::Idle);
+        assert_eq!(judge(true, &[], test, &LeakVerdict::Ok), LeakVerdict::Idle);
     }
 
     #[test]
@@ -215,18 +216,18 @@ mod tests {
                 true,
                 &trusted,
                 Ok(vec![(ip("162.158.1.1"), cf())]),
-                &DnsVerdict::Idle
+                &LeakVerdict::Idle
             ),
-            DnsVerdict::Ok
+            LeakVerdict::Ok
         );
         assert_eq!(
             judge(
                 true,
                 &trusted,
                 Ok(vec![(ip("162.158.1.1"), cf()), (ip("10.9.8.7"), isp())]),
-                &DnsVerdict::Ok
+                &LeakVerdict::Ok
             ),
-            DnsVerdict::Leak {
+            LeakVerdict::Leak {
                 name: "Home ISP".into(),
                 ip: ip("10.9.8.7")
             }
@@ -236,21 +237,21 @@ mod tests {
     #[test]
     fn judge_empty_list_warns() {
         assert!(matches!(
-            judge(true, &[cf()], Ok(vec![]), &DnsVerdict::Ok),
-            DnsVerdict::Warn(_)
+            judge(true, &[cf()], Ok(vec![]), &LeakVerdict::Ok),
+            LeakVerdict::Warn(_)
         ));
     }
 
     #[test]
     fn judge_error_keeps_leak() {
-        let leak = DnsVerdict::Leak {
+        let leak = LeakVerdict::Leak {
             name: "Home ISP".into(),
             ip: ip("10.9.8.7"),
         };
         assert_eq!(judge(true, &[cf()], Err("timeout".into()), &leak), leak);
         assert_eq!(
-            judge(true, &[cf()], Err("timeout".into()), &DnsVerdict::Ok),
-            DnsVerdict::Warn("timeout".into())
+            judge(true, &[cf()], Err("timeout".into()), &LeakVerdict::Ok),
+            LeakVerdict::Warn("timeout".into())
         );
     }
 
@@ -263,17 +264,27 @@ mod tests {
 
     #[test]
     fn suffixes() {
-        assert_eq!(status_suffix(&DnsVerdict::Idle), None);
-        assert_eq!(status_suffix(&DnsVerdict::Ok).as_deref(), Some("DNS OK"));
+        assert_eq!(status_suffix("DNS", &LeakVerdict::Idle), None);
         assert_eq!(
-            status_suffix(&DnsVerdict::Warn("x".into())).as_deref(),
+            status_suffix("DNS", &LeakVerdict::Ok).as_deref(),
+            Some("DNS OK")
+        );
+        assert_eq!(
+            status_suffix("IPv6", &LeakVerdict::Ok).as_deref(),
+            Some("IPv6 OK")
+        );
+        assert_eq!(
+            status_suffix("DNS", &LeakVerdict::Warn("x".into())).as_deref(),
             Some("DNS check failed")
         );
         assert_eq!(
-            status_suffix(&DnsVerdict::Leak {
-                name: "Home ISP".into(),
-                ip: ip("10.9.8.7")
-            })
+            status_suffix(
+                "DNS",
+                &LeakVerdict::Leak {
+                    name: "Home ISP".into(),
+                    ip: ip("10.9.8.7")
+                }
+            )
             .as_deref(),
             Some("DNS leak: Home ISP (10.9.8.7)")
         );

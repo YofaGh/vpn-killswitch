@@ -130,6 +130,39 @@ component Empty inherits Text {
     vertical-alignment: center;
 }
 
+// One leak check: title, what kills, and its switch, in a quiet card.
+component LeakSwitch inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Ink.hairline;
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text { text: title; font-weight: 500; }
+            Text {
+                text: "Kills when " + detail;
+                font-size: 12px;
+                wrap: word-wrap;
+                color: Ink.secondary;
+            }
+        }
+        Switch {
+            checked <=> root.checked;
+            accessible-label: title + " check";
+            toggled => { root.toggled(self.checked); }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "VPN Kill Switch";
     icon: @image-url("icon.svg");
@@ -158,6 +191,7 @@ export component AppWindow inherits Window {
     in property <string> pending-ip;
     in-out property <bool> settings-open: false;
     in-out property <bool> dns-check: false;
+    in-out property <bool> ipv6-check: false;
     in property <[string]> trusted-dns; // "Cloudflare, Inc. · AS13335"
     in property <string> pending-dns;
     in-out property <string> ip-draft <=> ip-input.text;
@@ -181,6 +215,7 @@ export component AppWindow inherits Window {
     callback toggle-maximize();
     callback close-window();
     callback set-dns-check(bool);
+    callback set-ipv6-check(bool);
     callback trust-dns();
     callback confirm-trust();
     callback cancel-trust();
@@ -525,21 +560,20 @@ export component AppWindow inherits Window {
 
                 VerticalLayout {
                     spacing: 8px;
-                    SectionLabel { text: "DNS leak check"; }
+                    SectionLabel { text: "Leak checks · ipleak.net, every 30 seconds"; }
                     HorizontalLayout {
                         spacing: 12px;
-                        Text {
-                            text: "Kill the programs when DNS lookups go to a provider you haven't trusted. Tested with ipleak.net every 30 seconds.";
-                            font-size: 12px;
-                            wrap: word-wrap;
-                            color: Ink.secondary;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        Switch {
+                        LeakSwitch {
+                            title: "DNS leak";
+                            detail: "DNS lookups go to a provider you haven't trusted";
                             checked <=> root.dns-check;
-                            accessible-label: "DNS leak check";
-                            toggled => { set-dns-check(self.checked); }
+                            toggled(on) => { set-dns-check(on); }
+                        }
+                        LeakSwitch {
+                            title: "IPv6 leak";
+                            detail: "IPv6 reaches the internet outside the VPN";
+                            checked <=> root.ipv6-check;
+                            toggled(on) => { set-ipv6-check(on); }
                         }
                     }
                 }

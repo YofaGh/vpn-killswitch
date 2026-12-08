@@ -5,6 +5,7 @@ mod decide;
 mod dnsleak;
 mod eventlog;
 mod instance;
+mod ipv6leak;
 mod kill;
 mod lookup;
 mod proxy;
@@ -19,7 +20,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use config::{Config, Program};
 use decide::{Decider, Verdict};
-use dnsleak::DnsVerdict;
+use dnsleak::LeakVerdict;
 
 slint::include_modules!();
 
@@ -31,11 +32,12 @@ static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const DNS_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Latest DNS test verdict, written by the DNS thread, read by the watcher.
-static DNS_VERDICT: Mutex<DnsVerdict> = Mutex::new(DnsVerdict::Idle);
+/// Latest DNS and IPv6 leak verdicts, written by the leak thread, read by the watcher.
+static DNS_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
+static V6_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
 /// Whether the last IP check was green; "Trust current DNS" needs it.
 static IP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Wakes the DNS thread early after a DNS setting changes.
+/// Wakes the leak thread early after a DNS or IPv6 setting changes.
 static DNS_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
 
 fn wake_dns() {
@@ -97,6 +99,7 @@ fn refresh(ui: &AppWindow, cfg: &Config) {
     ui.set_whitelist(to_model(&cfg.whitelist));
     ui.set_protection(cfg.protection);
     ui.set_dns_check(cfg.dns_check);
+    ui.set_ipv6_check(cfg.ipv6_check);
     ui.set_trusted_dns(to_model(
         &cfg.trusted_dns
             .iter()
@@ -206,38 +209,72 @@ fn dns_test(
     .unwrap_or_else(|_| Err("internal error".into()))
 }
 
-/// Log line for a new DNS verdict, `None` for Idle.
-fn dns_log_line(v: &DnsVerdict) -> Option<String> {
+/// One IPv6 check. Debug builds: `VKS_DEMO_DNS` also fakes "no IPv6 route" for screenshots.
+fn ipv6_test() -> (
+    Result<config::Provider, String>,
+    Option<(IpAddr, config::Provider)>,
+) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("VKS_DEMO_DNS").is_some() {
+        return (Err("demo".into()), None);
+    }
+    let proxy = proxy::system_proxy();
+    std::panic::catch_unwind(|| ipv6leak::run_check(proxy.as_deref()))
+        .unwrap_or_else(|_| (Err("internal error".into()), None))
+}
+
+/// Log line for a new leak verdict, `None` for Idle.
+fn leak_log_line(label: &str, v: &LeakVerdict) -> Option<String> {
     match v {
-        DnsVerdict::Warn(why) => Some(format!("DNS check failed: {why}")),
-        other => dnsleak::status_suffix(other),
+        LeakVerdict::Warn(why) => Some(format!("{label} check failed: {why}")),
+        other => dnsleak::status_suffix(label, other),
     }
 }
 
-/// Background loop for the DNS test: every 30 s, or right away when woken.
-fn dns_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Receiver<()>) {
+/// Stores a new verdict for the watcher and logs it when it changed.
+fn publish(
+    weak: &slint::Weak<AppWindow>,
+    label: &'static str,
+    slot: &Mutex<LeakVerdict>,
+    prev: &mut LeakVerdict,
+    verdict: LeakVerdict,
+) {
+    let changed = std::mem::discriminant(&verdict) != std::mem::discriminant(prev)
+        || matches!(verdict, LeakVerdict::Leak { .. }) && verdict != *prev;
+    if let Some(line) = leak_log_line(label, &verdict).filter(|_| changed) {
+        let _ = weak.upgrade_in_event_loop(move |ui| log_event(&ui, &line));
+    }
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = verdict.clone();
+    *prev = verdict;
+}
+
+/// Background loop for the DNS and IPv6 checks: every 30 s, or right away when woken.
+fn leak_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Receiver<()>) {
     let mut cache = HashMap::new();
-    let mut prev = DnsVerdict::Idle;
+    let (mut prev_dns, mut prev_v6) = (LeakVerdict::Idle, LeakVerdict::Idle);
     loop {
-        let (active, trusted) = {
+        let (dns_on, v6_on, trusted) = {
             let c = shared.lock().unwrap_or_else(|p| p.into_inner());
+            let watching = !c.whitelist.is_empty();
             (
-                c.dns_check && !c.whitelist.is_empty(),
+                c.dns_check && watching,
+                c.ipv6_check && watching,
                 c.trusted_dns.clone(),
             )
         };
-        let verdict = if active && !trusted.is_empty() {
-            dnsleak::judge(true, &trusted, dns_test(&mut cache), &prev)
+        let dns = if dns_on && !trusted.is_empty() {
+            dnsleak::judge(true, &trusted, dns_test(&mut cache), &prev_dns)
         } else {
-            DnsVerdict::Idle
+            LeakVerdict::Idle
         };
-        let changed = std::mem::discriminant(&verdict) != std::mem::discriminant(&prev)
-            || matches!(verdict, DnsVerdict::Leak { .. }) && verdict != prev;
-        if let Some(line) = dns_log_line(&verdict).filter(|_| changed) {
-            let _ = weak.upgrade_in_event_loop(move |ui| log_event(&ui, &line));
-        }
-        *DNS_VERDICT.lock().unwrap_or_else(|p| p.into_inner()) = verdict.clone();
-        prev = verdict;
+        publish(&weak, "DNS", &DNS_VERDICT, &mut prev_dns, dns);
+        let v6 = if v6_on {
+            let (vpn, seen) = ipv6_test();
+            ipv6leak::judge(true, vpn, seen, &prev_v6)
+        } else {
+            LeakVerdict::Idle
+        };
+        publish(&weak, "IPv6", &V6_VERDICT, &mut prev_v6, v6);
         // Drain extra wakes so several quick changes cause one test.
         if wake.recv_timeout(DNS_INTERVAL).is_ok() {
             while wake.try_recv().is_ok() {}
@@ -285,26 +322,32 @@ fn should_kill(verdict: &Verdict, protection: bool) -> bool {
     protection && matches!(verdict, Verdict::Kill(_))
 }
 
-/// The kill gate with the DNS check included.
-fn should_kill_any(ip: &Verdict, dns: &DnsVerdict, protection: bool) -> bool {
-    should_kill(ip, protection) || protection && matches!(dns, DnsVerdict::Leak { .. })
+/// The kill gate with the leak checks included.
+fn should_kill_any(ip: &Verdict, leaks: &[&LeakVerdict], protection: bool) -> bool {
+    should_kill(ip, protection)
+        || protection && leaks.iter().any(|v| matches!(v, LeakVerdict::Leak { .. }))
 }
 
-/// The IP status plus the DNS part. A leak turns it red, a failed DNS test amber.
+/// The IP status plus each leak check's part. A leak turns it red, a failed check amber.
 fn combine_status(
     ip: (&'static str, String),
-    dns: &DnsVerdict,
+    leaks: &[(&str, &LeakVerdict)],
     protection: bool,
 ) -> (&'static str, String) {
-    let Some(suffix) = dnsleak::status_suffix(dns) else {
-        return ip;
-    };
-    let kind = match dns {
-        DnsVerdict::Leak { .. } if protection => "off",
-        DnsVerdict::Warn(_) if protection && ip.0 == "ok" => "warn",
-        _ => ip.0,
-    };
-    (kind, format!("{}  ·  {suffix}", ip.1))
+    let (mut kind, mut text) = ip;
+    let ip_ok = kind == "ok";
+    for (label, v) in leaks {
+        let Some(suffix) = dnsleak::status_suffix(label, v) else {
+            continue;
+        };
+        text = format!("{text}  ·  {suffix}");
+        kind = match v {
+            LeakVerdict::Leak { .. } if protection => "off",
+            LeakVerdict::Warn(_) if protection && ip_ok && kind == "ok" => "warn",
+            _ => kind,
+        };
+    }
+    (kind, text)
 }
 
 /// Status for one check. With protection off nothing is killed and the status stays grey.
@@ -361,8 +404,9 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            let v6 = V6_VERDICT.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let mut procs = kill::snapshot(&mut sys);
-            if should_kill_any(&verdict, &dns, protection) {
+            if should_kill_any(&verdict, &[&dns, &v6], protection) {
                 let report = kill::kill_matching(&sys, &procs, &programs);
                 if let Some(note) = kill_note(&report, &now_hms()) {
                     last_kill = Some(note);
@@ -392,7 +436,11 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                     .clone();
                 refresh_programs(&ui, &programs);
             });
-            combine_status(verdict_status(&verdict, protection), &dns, protection)
+            combine_status(
+                verdict_status(&verdict, protection),
+                &[("DNS", &dns), ("IPv6", &v6)],
+                protection,
+            )
         });
         let mut events = Vec::new();
         if eventlog::status_changed(
@@ -795,6 +843,22 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let s = shared.clone();
+    let s2 = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_ipv6_check(move |on| {
+        let ui = w.unwrap();
+        update(&ui, &s2, |c| c.ipv6_check = on);
+        log_event(
+            &ui,
+            if on {
+                "IPv6 leak check turned on"
+            } else {
+                "IPv6 leak check turned off"
+            },
+        );
+        wake_dns();
+    });
+
     let w = ui.as_weak();
     ui.on_trust_dns(move || {
         let ui = w.unwrap();
@@ -899,7 +963,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let _ = DNS_WAKE.set(tx);
     let weak = ui.as_weak();
     let s = shared.clone();
-    std::thread::spawn(move || dns_watch(weak, s, rx));
+    std::thread::spawn(move || leak_watch(weak, s, rx));
 
     let weak = ui.as_weak();
     std::thread::spawn(move || watch(weak, shared));
@@ -970,18 +1034,22 @@ mod tests {
     }
 
     #[test]
-    fn dns_leak_kills_only_when_protected() {
-        let leak = DnsVerdict::Leak {
+    fn leaks_kill_only_when_protected() {
+        let leak = LeakVerdict::Leak {
             name: "Home ISP".into(),
             ip: "10.9.8.7".parse().unwrap(),
         };
         let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
-        assert!(should_kill_any(&ok, &leak, true));
-        assert!(!should_kill_any(&ok, &leak, false));
-        assert!(!should_kill_any(&ok, &DnsVerdict::Warn("x".into()), true));
+        assert!(should_kill_any(&ok, &[&LeakVerdict::Ok, &leak], true));
+        assert!(!should_kill_any(&ok, &[&leak], false));
+        assert!(!should_kill_any(
+            &ok,
+            &[&LeakVerdict::Warn("x".into()), &LeakVerdict::Ok],
+            true
+        ));
         assert!(should_kill_any(
             &Verdict::Kill("x".into()),
-            &DnsVerdict::Ok,
+            &[&LeakVerdict::Ok],
             true
         ));
     }
@@ -990,23 +1058,30 @@ mod tests {
     fn combine_status_formats() {
         let ok = || ("ok", "VPN OK (1.2.3.4)".to_string());
         assert_eq!(
-            combine_status(ok(), &DnsVerdict::Ok, true),
-            ("ok", "VPN OK (1.2.3.4)  ·  DNS OK".to_string())
+            combine_status(
+                ok(),
+                &[("DNS", &LeakVerdict::Ok), ("IPv6", &LeakVerdict::Ok)],
+                true
+            ),
+            ("ok", "VPN OK (1.2.3.4)  ·  DNS OK  ·  IPv6 OK".to_string())
         );
-        assert_eq!(combine_status(ok(), &DnsVerdict::Idle, true), ok());
-        let leak = DnsVerdict::Leak {
+        assert_eq!(
+            combine_status(ok(), &[("DNS", &LeakVerdict::Idle)], true),
+            ok()
+        );
+        let leak = LeakVerdict::Leak {
             name: "Home ISP".into(),
-            ip: "10.9.8.7".parse().unwrap(),
+            ip: "2001:db8::7".parse().unwrap(),
         };
         assert_eq!(
-            combine_status(ok(), &leak, true),
+            combine_status(ok(), &[("DNS", &LeakVerdict::Idle), ("IPv6", &leak)], true),
             (
                 "off",
-                "VPN OK (1.2.3.4)  ·  DNS leak: Home ISP (10.9.8.7)".to_string()
+                "VPN OK (1.2.3.4)  ·  IPv6 leak: Home ISP (2001:db8::7)".to_string()
             )
         );
         let paused = ("idle", "Paused · VPN OK (1.2.3.4)".to_string());
-        assert_eq!(combine_status(paused, &leak, false).0, "idle");
+        assert_eq!(combine_status(paused, &[("IPv6", &leak)], false).0, "idle");
     }
 
     #[test]

@@ -98,12 +98,15 @@ fn program_rows(programs: &[Program]) -> Vec<ProgramRow> {
 }
 
 fn refresh(ui: &AppWindow, cfg: &Config) {
-    ui.set_whitelist(to_model(
-        &cfg.whitelist
+    ui.set_whitelist(ModelRc::new(VecModel::from(
+        cfg.whitelist
             .iter()
-            .map(|e| e.ip.clone())
+            .map(|e| IpRow {
+                ip: e.ip.as_str().into(),
+                enabled: e.enabled,
+            })
             .collect::<Vec<_>>(),
-    ));
+    )));
     ui.set_protection(cfg.protection);
     ui.set_dns_check(cfg.dns_check);
     ui.set_ipv6_check(cfg.ipv6_check);
@@ -988,6 +991,26 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         if let Some(e) = removed {
             log_event(&ui, &format!("Removed {} from the whitelist", e.ip));
+        }
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_ip_enabled(move |i, on| {
+        let ui = w.unwrap();
+        let mut ip = None;
+        update(&ui, &s, |c| {
+            if let Some(e) = c.whitelist.get_mut(i as usize) {
+                e.enabled = on;
+                ip = Some(e.ip.clone());
+            }
+        });
+        if let Some(ip) = ip {
+            log_event(
+                &ui,
+                &format!("{ip} {}", if on { "enabled" } else { "disabled" }),
+            );
+            wake_dns(); // drop a stale DNS/IPv6 verdict now, not up to 30 s later
         }
     });
 

@@ -7,6 +7,11 @@ export struct ProgramRow {
     running: int, // processes it would kill right now; -1 = not counted yet
 }
 
+export struct IpRow {
+    ip: string,
+    enabled: bool,
+}
+
 // Windows 11's own icon font, so the title bar buttons match the system's.
 global Icons {
     out property <string> font: "Segoe Fluent Icons";
@@ -177,7 +182,7 @@ export component AppWindow inherits Window {
     min-width: 560px;
     min-height: 380px;
 
-    in property <[string]> whitelist;
+    in property <[IpRow]> whitelist;
     in property <[ProgramRow]> programs;
     in-out property <bool> protection: true;
     in-out property <bool> pinned: false;
@@ -206,6 +211,7 @@ export component AppWindow inherits Window {
     callback confirm-add();
     callback cancel-add();
     callback remove-ip(int);
+    callback set-ip-enabled(int, bool);
     callback add-program(string);
     callback remove-program(int);
     callback set-protection(bool);
@@ -365,22 +371,29 @@ export component AppWindow inherits Window {
                         clip: true;
                         if whitelist.length == 0: Empty { text: "No IPs yet"; }
                         ListView {
-                            for ip[i] in whitelist: HorizontalLayout {
-                                height: 32px;
-                                padding-left: 12px;
+                            for row[i] in whitelist: HorizontalLayout {
+                                height: 36px;
+                                padding-left: 8px;
                                 padding-right: 4px;
+                                spacing: 8px;
+                                Switch {
+                                    checked: row.enabled;
+                                    accessible-label: (row.enabled ? "Disable " : "Enable ") + row.ip;
+                                    toggled => { set-ip-enabled(i, self.checked); }
+                                }
                                 Text {
-                                    text: ip;
+                                    text: row.ip;
                                     font-family: Ink.mono;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                     horizontal-stretch: 1;
                                     overflow: elide;
+                                    color: row.enabled ? Ink.primary : Ink.muted;
                                 }
                                 IconButton {
                                     glyph: Icons.remove;
-                                    label: "Remove " + ip;
-                                    y: 2px;
+                                    label: "Remove " + row.ip;
+                                    y: 4px;
                                     clicked => { remove-ip(i); }
                                 }
                             }

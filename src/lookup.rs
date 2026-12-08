@@ -1,0 +1,73 @@
+use std::net::IpAddr;
+use std::time::Duration;
+
+const IPLEAK: &str = "https://ipleak.net/json/";
+const IPIFY: &str = "https://api.ipify.org";
+
+/// `ip` field of the ipleak.net/json/ response.
+pub fn parse_ipleak(body: &str) -> Option<IpAddr> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    v.get("ip")?.as_str()?.parse().ok()
+}
+
+/// api.ipify.org plain-text body.
+pub fn parse_ipify(body: &str) -> Option<IpAddr> {
+    body.trim().parse().ok()
+}
+
+/// Public IP via ipleak, falling back to ipify; through `proxy` when given.
+pub fn public_ip(proxy: Option<&str>) -> Result<IpAddr, String> {
+    let proxy = match proxy {
+        // A broken proxy URL must fail the lookup (fail closed), not silently go direct.
+        Some(url) => Some(ureq::Proxy::new(url).map_err(|e| format!("bad proxy {url}: {e}"))?),
+        None => None,
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(3)))
+        .proxy(proxy) // explicit, so ureq never picks up proxy env vars on its own
+        .build()
+        .into();
+    let fetch = |url: &str, parse: fn(&str) -> Option<IpAddr>| -> Result<IpAddr, String> {
+        let body = agent
+            .get(url)
+            .call()
+            .map_err(|e| e.to_string())?
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        parse(&body).ok_or_else(|| "unexpected response".to_string())
+    };
+    fetch(IPLEAK, parse_ipleak).or_else(|_| fetch(IPIFY, parse_ipify))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipleak_ok() {
+        assert_eq!(
+            parse_ipleak(r#"{"ip":"185.12.34.56","country_code":"DE"}"#),
+            Some("185.12.34.56".parse().unwrap())
+        );
+    }
+    #[test]
+    fn ipleak_bad() {
+        assert_eq!(parse_ipleak("<html>"), None);
+        assert_eq!(parse_ipleak(r#"{"ip":"nope"}"#), None);
+    }
+    #[test]
+    fn ipify_ok() {
+        assert_eq!(parse_ipify("2001:db8::1\n"), Some("2001:db8::1".parse().unwrap()));
+    }
+    #[test]
+    fn ipify_empty() {
+        assert_eq!(parse_ipify(""), None);
+    }
+    #[test]
+    #[ignore]
+    fn live_lookup() {
+        let proxy = crate::proxy::system_proxy();
+        println!("proxy={proxy:?} ip={:?}", public_ip(proxy.as_deref()));
+    }
+}

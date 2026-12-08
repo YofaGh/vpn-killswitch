@@ -1,10 +1,13 @@
 use std::net::IpAddr;
 
-/// Entries are compared as parsed addresses, so IPv6 case and spacing don't matter.
-pub fn parse_whitelist(entries: &[String]) -> Vec<IpAddr> {
+use crate::config::WhitelistEntry;
+
+/// Enabled entries only, compared as parsed addresses, so IPv6 case and spacing don't matter.
+pub fn parse_whitelist(entries: &[WhitelistEntry]) -> Vec<IpAddr> {
     entries
         .iter()
-        .filter_map(|e| e.trim().parse().ok())
+        .filter(|e| e.enabled)
+        .filter_map(|e| e.ip.trim().parse().ok())
         .collect()
 }
 
@@ -100,13 +103,35 @@ mod tests {
     }
     #[test]
     fn ipv6_case_insensitive() {
-        let wl = parse_whitelist(&[" 2001:DB8::1 ".into(), "garbage".into()]);
+        let wl = parse_whitelist(&[
+            WhitelistEntry::new(" 2001:DB8::1 "),
+            WhitelistEntry::new("garbage"),
+        ]);
         assert_eq!(wl, vec![ip("2001:db8::1")]);
         let mut d = Decider::default();
         assert_eq!(
             d.step(&wl, Ok(ip("2001:db8::1"))),
             Verdict::Ok(ip("2001:db8::1"))
         );
+    }
+    #[test]
+    fn disabled_ips_ignored() {
+        let wl = parse_whitelist(&[
+            WhitelistEntry::new("1.2.3.4"),
+            WhitelistEntry {
+                ip: "5.6.7.8".into(),
+                enabled: false,
+            },
+        ]);
+        assert_eq!(wl, vec![ip("1.2.3.4")]);
+    }
+    #[test]
+    fn all_disabled_is_idle() {
+        let wl = parse_whitelist(&[WhitelistEntry {
+            ip: "1.2.3.4".into(),
+            enabled: false,
+        }]);
+        assert_eq!(Decider::default().step(&wl, err()), Verdict::Idle);
     }
     #[test]
     fn one_failure_warns_two_kill() {

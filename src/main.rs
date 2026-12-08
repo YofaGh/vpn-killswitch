@@ -98,7 +98,15 @@ fn program_rows(programs: &[Program]) -> Vec<ProgramRow> {
 }
 
 fn refresh(ui: &AppWindow, cfg: &Config) {
-    ui.set_whitelist(to_model(&cfg.whitelist));
+    ui.set_whitelist(ModelRc::new(VecModel::from(
+        cfg.whitelist
+            .iter()
+            .map(|e| IpRow {
+                ip: e.ip.as_str().into(),
+                enabled: e.enabled,
+            })
+            .collect::<Vec<_>>(),
+    )));
     ui.set_protection(cfg.protection);
     ui.set_dns_check(cfg.dns_check);
     ui.set_ipv6_check(cfg.ipv6_check);
@@ -150,11 +158,17 @@ fn update(ui: &AppWindow, shared: &Shared, change: impl FnOnce(&mut Config)) {
     refresh(ui, &cfg);
 }
 
+/// Is `ip` listed, switched on or off?
+fn whitelist_has(entries: &[config::WhitelistEntry], ip: IpAddr) -> bool {
+    entries.iter().any(|e| e.ip.trim().parse() == Ok(ip))
+}
+
 fn add_whitelist(ui: &AppWindow, shared: &Shared, ip: IpAddr) {
     let mut added = false;
     update(ui, shared, |c| {
-        if !decide::parse_whitelist(&c.whitelist).contains(&ip) {
-            c.whitelist.push(ip.to_string());
+        if !whitelist_has(&c.whitelist, ip) {
+            c.whitelist
+                .push(config::WhitelistEntry::new(ip.to_string()));
             added = true;
         }
     });
@@ -257,7 +271,7 @@ fn leak_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mps
     loop {
         let (dns_on, v6_on, trusted) = {
             let c = shared.lock().unwrap_or_else(|p| p.into_inner());
-            let watching = !c.whitelist.is_empty();
+            let watching = !decide::parse_whitelist(&c.whitelist).is_empty();
             (
                 c.dns_check && watching,
                 c.ipv6_check && watching,
@@ -569,9 +583,12 @@ fn should_kill(verdict: &Verdict, protection: bool) -> bool {
 }
 
 /// The kill gate with the leak checks included.
+/// With no active IP nothing is watched, so a leak verdict still in flight doesn't count.
 fn should_kill_any(ip: &Verdict, leaks: &[&LeakVerdict], protection: bool) -> bool {
     should_kill(ip, protection)
-        || protection && leaks.iter().any(|v| matches!(v, LeakVerdict::Leak { .. }))
+        || protection
+            && *ip != Verdict::Idle
+            && leaks.iter().any(|v| matches!(v, LeakVerdict::Leak { .. }))
 }
 
 /// The IP status plus each leak check's part. A leak turns it red, a failed check amber.
@@ -597,8 +614,14 @@ fn combine_status(
 }
 
 /// Status for one check. With protection off nothing is killed and the status stays grey.
-fn verdict_status(verdict: &Verdict, protection: bool) -> (&'static str, String) {
+/// `has_entries`: the whitelist lists IPs, even if all are switched off.
+fn verdict_status(
+    verdict: &Verdict,
+    protection: bool,
+    has_entries: bool,
+) -> (&'static str, String) {
     let (kind, text) = match verdict {
+        Verdict::Idle if has_entries => ("idle", "All IPs are switched off".to_string()),
         Verdict::Idle => ("idle", "Add an IP to start watching".to_string()),
         Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip})")),
         Verdict::Warn(reason) => ("warn", reason.clone()),
@@ -633,9 +656,13 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     loop {
         let mut killed_now: Option<String> = None;
         let (kind, mut text) = guarded(|| {
-            let whitelist = decide::parse_whitelist(
-                &shared.lock().unwrap_or_else(|p| p.into_inner()).whitelist,
-            );
+            let (whitelist, has_entries) = {
+                let c = shared.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    decide::parse_whitelist(&c.whitelist),
+                    !c.whitelist.is_empty(),
+                )
+            };
             let verdict = decider.step(&whitelist, current_ip());
             // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
             let (programs, protection) = {
@@ -683,7 +710,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                 refresh_programs(&ui, &programs);
             });
             combine_status(
-                verdict_status(&verdict, protection),
+                verdict_status(&verdict, protection, has_entries),
                 &[("DNS", &dns), ("IPv6", &v6)],
                 protection,
             )
@@ -834,23 +861,74 @@ fn wire_window_controls(ui: &AppWindow) {
 }
 
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
-fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
+/// Why "Kill all and exit" must not exit: something it was told to kill still runs.
+fn kill_all_failure(report: &kill::KillReport) -> Option<String> {
+    (!report.failed.is_empty()).then(|| {
+        format!(
+            "Could not kill {}, so the app stays open",
+            report.failed.join(", ")
+        )
+    })
+}
+
+/// Kill every enabled program, protection on or off, then quit. Stays open if a kill failed.
+fn kill_all_and_exit(shared: &Shared, weak: slint::Weak<AppWindow>) {
+    let programs = shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .programs
+        .clone();
+    let failure = match sysinfo::System::new() {
+        Ok(mut sys) => {
+            let procs = kill::snapshot(&mut sys);
+            kill_all_failure(&kill::kill_matching(&sys, &procs, &programs))
+        }
+        Err(e) => Some(format!(
+            "Could not read processes ({e}), so the app stays open"
+        )),
+    };
+    match failure {
+        None => {
+            let _ = slint::invoke_from_event_loop(|| {
+                let _ = slint::quit_event_loop();
+            });
+        }
+        Some(msg) => {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                show_window(&ui);
+                ui.set_message(msg.as_str().into());
+                log_event(&ui, &msg);
+            });
+        }
+    }
+}
+
+fn build_tray(
+    ui: &AppWindow,
+    shared: Shared,
+) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let show = MenuItem::new("Show", true, None);
+    let kill_exit = MenuItem::new("Kill all and exit", true, None);
     let quit = MenuItem::new("Quit (stops protection)", true, None);
     let menu = Menu::new();
     menu.append(&show)?;
+    menu.append(&kill_exit)?;
     menu.append(&quit)?;
     let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
+    let kill_exit_id = kill_exit.id().clone();
 
     let weak = ui.as_weak();
+    let kill_weak = ui.as_weak();
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         if e.id == show_id {
             let _ = weak.upgrade_in_event_loop(|ui| {
                 show_window(&ui);
             });
+        } else if e.id == kill_exit_id {
+            kill_all_and_exit(&shared, kill_weak.clone());
         } else if e.id == quit_id {
             let _ = slint::invoke_from_event_loop(|| {
                 let _ = slint::quit_event_loop();
@@ -965,8 +1043,29 @@ fn main() -> Result<(), slint::PlatformError> {
                 removed = Some(c.whitelist.remove(i as usize));
             }
         });
-        if let Some(ip) = removed {
-            log_event(&ui, &format!("Removed {ip} from the whitelist"));
+        if let Some(e) = removed {
+            log_event(&ui, &format!("Removed {} from the whitelist", e.ip));
+            wake_dns(); // drop a stale DNS/IPv6 verdict now, not up to 30 s later
+        }
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_ip_enabled(move |i, on| {
+        let ui = w.unwrap();
+        let mut ip = None;
+        update(&ui, &s, |c| {
+            if let Some(e) = c.whitelist.get_mut(i as usize) {
+                e.enabled = on;
+                ip = Some(e.ip.clone());
+            }
+        });
+        if let Some(ip) = ip {
+            log_event(
+                &ui,
+                &format!("{ip} {}", if on { "enabled" } else { "disabled" }),
+            );
+            wake_dns(); // drop a stale DNS/IPv6 verdict now, not up to 30 s later
         }
     });
 
@@ -1247,6 +1346,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let w = ui.as_weak();
     ui.on_later_update(move || w.unwrap().set_update_version(SharedString::new()));
     ui.on_open_releases(update::open_releases_page);
+    ui.on_open_github(|| update::open_url(env!("CARGO_PKG_REPOSITORY")));
+    let w = ui.as_weak();
+    ui.on_copy_log(move || {
+        let text = LOG.with(|log| {
+            log.borrow()
+                .lines()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        w.unwrap().invoke_copy_text(text.into());
+    });
     let w = ui.as_weak();
     ui.on_install_update(move || install_update(&w.unwrap()));
 
@@ -1265,7 +1376,8 @@ fn main() -> Result<(), slint::PlatformError> {
     std::thread::spawn(move || update_watch(weak, s, rx, later));
 
     let weak = ui.as_weak();
-    std::thread::spawn(move || watch(weak, shared));
+    let s = shared.clone();
+    std::thread::spawn(move || watch(weak, s));
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -1277,8 +1389,12 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     });
 
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_kill_all_exit(move || kill_all_and_exit(&s, w.clone()));
+
     // Without a tray the window is the only way back in, so keep going but say so.
-    match build_tray(&ui) {
+    match build_tray(&ui, shared.clone()) {
         Ok(tray) => {
             TRAY.with(|t| *t.borrow_mut() = Some(tray));
             #[cfg(target_os = "linux")]
@@ -1326,19 +1442,69 @@ mod tests {
     }
 
     #[test]
+    fn no_active_ip_ignores_stale_leaks() {
+        let leak = LeakVerdict::Leak {
+            name: "ISP".into(),
+            ip: "9.9.9.9".parse().unwrap(),
+        };
+        assert!(!should_kill_any(&Verdict::Idle, &[&leak], true));
+        let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
+        assert!(should_kill_any(&ok, &[&leak], true));
+    }
+
+    #[test]
+    fn kill_all_stays_open_when_a_kill_fails() {
+        let ok = kill::KillReport {
+            killed: vec!["a.exe".into()],
+            failed: vec![],
+        };
+        assert_eq!(kill_all_failure(&ok), None);
+        let bad = kill::KillReport {
+            killed: vec![],
+            failed: vec!["b.exe".into()],
+        };
+        assert_eq!(
+            kill_all_failure(&bad).as_deref(),
+            Some("Could not kill b.exe, so the app stays open")
+        );
+    }
+
+    #[test]
+    fn idle_text_says_why() {
+        assert_eq!(
+            verdict_status(&Verdict::Idle, true, false).1,
+            "Add an IP to start watching"
+        );
+        assert_eq!(
+            verdict_status(&Verdict::Idle, true, true).1,
+            "All IPs are switched off"
+        );
+    }
+
+    #[test]
+    fn add_ignores_duplicate_even_if_disabled() {
+        let wl = [config::WhitelistEntry {
+            ip: "1.2.3.4".into(),
+            enabled: false,
+        }];
+        assert!(whitelist_has(&wl, "1.2.3.4".parse().unwrap()));
+        assert!(!whitelist_has(&wl, "1.2.3.5".parse().unwrap()));
+    }
+
+    #[test]
     fn paused_never_red_and_says_so() {
         let kill = Verdict::Kill("IP 1.1.1.1 not in whitelist".into());
-        assert_eq!(verdict_status(&kill, true).0, "off");
-        let (kind, text) = verdict_status(&kill, false);
+        assert_eq!(verdict_status(&kill, true, false).0, "off");
+        let (kind, text) = verdict_status(&kill, false, false);
         assert_eq!(kind, "idle");
         assert_eq!(text, "Paused · VPN OFF: IP 1.1.1.1 not in whitelist");
         let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
         assert_eq!(
-            verdict_status(&ok, false),
+            verdict_status(&ok, false, false),
             ("idle", "Paused · VPN OK (1.2.3.4)".to_string())
         );
         assert_eq!(
-            verdict_status(&ok, true),
+            verdict_status(&ok, true, false),
             ("ok", "VPN OK (1.2.3.4)".to_string())
         );
     }

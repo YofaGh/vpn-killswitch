@@ -337,18 +337,21 @@ pub fn launch_msi(msi: &Path, exe: &Path) -> Result<(), String> {
 
 /// Open the releases page in the default browser. Errors are ignored.
 pub fn open_releases_page() {
+    open_url(RELEASES_URL);
+}
+
+/// Open `url` in the default browser. Errors are ignored.
+pub fn open_url(url: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("cmd")
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .args(["/c", "start", "", RELEASES_URL])
+            .args(["/c", "start", "", url])
             .spawn();
     }
     #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open")
-        .arg(RELEASES_URL)
-        .spawn();
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 #[cfg(test)]

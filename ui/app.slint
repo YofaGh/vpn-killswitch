@@ -7,6 +7,11 @@ export struct ProgramRow {
     running: int, // processes it would kill right now; -1 = not counted yet
 }
 
+export struct IpRow {
+    ip: string,
+    enabled: bool,
+}
+
 // Windows 11's own icon font, so the title bar buttons match the system's.
 global Icons {
     out property <string> font: "Segoe Fluent Icons";
@@ -20,6 +25,7 @@ global Icons {
     out property <string> back: "\u{E72B}";
     out property <string> add: "\u{E710}";
     out property <string> remove: "\u{E711}";
+    out property <string> copy: "\u{E8C8}";
 }
 
 global Ink {
@@ -177,7 +183,7 @@ export component AppWindow inherits Window {
     min-width: 560px;
     min-height: 380px;
 
-    in property <[string]> whitelist;
+    in property <[IpRow]> whitelist;
     in property <[ProgramRow]> programs;
     in-out property <bool> protection: true;
     in-out property <bool> pinned: false;
@@ -206,6 +212,7 @@ export component AppWindow inherits Window {
     callback confirm-add();
     callback cancel-add();
     callback remove-ip(int);
+    callback set-ip-enabled(int, bool);
     callback add-program(string);
     callback remove-program(int);
     callback set-protection(bool);
@@ -229,10 +236,26 @@ export component AppWindow inherits Window {
     callback install-update();
     callback later-update();
     callback open-releases();
+    callback kill-all-exit();
+    callback open-github();
+    callback copy-log();
 
     // Rust calls this after setting `theme` from the saved settings.
     public function apply-theme() {
         Palette.color-scheme = theme == "light" ? ColorScheme.light : theme == "dark" ? ColorScheme.dark : ColorScheme.unknown;
+    }
+
+    // The window has no clipboard API of its own, so copy goes through a hidden text field.
+    public function copy-text(t: string) {
+        clip.text = t;
+        clip.select-all();
+        clip.copy();
+    }
+    clip := TextInput {
+        width: 0;
+        height: 0;
+        opacity: 0;
+        read-only: true;
     }
 
     property <color> status-color: status-kind == "ok" ? #2e9d4d : status-kind == "off" ? #d93a3a : status-kind == "warn" ? #d99a1c : #8a8a8a;
@@ -365,22 +388,29 @@ export component AppWindow inherits Window {
                         clip: true;
                         if whitelist.length == 0: Empty { text: "No IPs yet"; }
                         ListView {
-                            for ip[i] in whitelist: HorizontalLayout {
-                                height: 32px;
-                                padding-left: 12px;
+                            for row[i] in whitelist: HorizontalLayout {
+                                height: 36px;
+                                padding-left: 8px;
                                 padding-right: 4px;
+                                spacing: 8px;
+                                Switch {
+                                    checked: row.enabled;
+                                    accessible-label: (row.enabled ? "Disable " : "Enable ") + row.ip;
+                                    toggled => { set-ip-enabled(i, self.checked); }
+                                }
                                 Text {
-                                    text: ip;
+                                    text: row.ip;
                                     font-family: Ink.mono;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                     horizontal-stretch: 1;
                                     overflow: elide;
+                                    color: row.enabled ? Ink.primary : Ink.muted;
                                 }
                                 IconButton {
                                     glyph: Icons.remove;
-                                    label: "Remove " + ip;
-                                    y: 2px;
+                                    label: "Remove " + row.ip;
+                                    y: 4px;
                                     clicked => { remove-ip(i); }
                                 }
                             }
@@ -509,7 +539,19 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 spacing: 8px;
                 vertical-stretch: 0;
-                SectionLabel { text: "Log"; }
+                HorizontalLayout {
+                    SectionLabel {
+                        text: "Log";
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        glyph: Icons.copy;
+                        label: "Copy log";
+                        size: 24px;
+                        clicked => { copy-log(); }
+                    }
+                }
                 Rectangle {
                     height: 76px;
                     border-radius: 8px;
@@ -604,6 +646,11 @@ export component AppWindow inherits Window {
                             text: "Check for updates";
                             clicked => { check-update(); }
                         }
+                        TextButton {
+                            text: "GitHub";
+                            accessible-label: "Open the GitHub page";
+                            clicked => { open-github(); }
+                        }
                         Text {
                             text: update-status;
                             font-size: 12px;
@@ -692,6 +739,14 @@ export component AppWindow inherits Window {
                     text: message;
                     wrap: word-wrap;
                     color: dark-bg ? #f0857b : #b3261e;
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Kill all and exit";
+                        clicked => { kill-all-exit(); }
+                    }
                 }
             }
         }

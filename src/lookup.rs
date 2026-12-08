@@ -1,8 +1,9 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-const IPLEAK: &str = "https://ipleak.net/json/";
-const IPIFY: &str = "https://api64.ipify.org";
+// IPv4-only on purpose: the user whitelists the IPv4 that ipleak.net shows them.
+const IPLEAK: &str = "https://ipv4.ipleak.net/json/";
+const IPIFY: &str = "https://api.ipify.org";
 
 /// `ip` field of the ipleak.net/json/ response.
 pub fn parse_ipleak(body: &str) -> Option<IpAddr> {
@@ -65,9 +66,11 @@ mod tests {
         assert_eq!(parse_ipify(""), None);
     }
     #[test]
-    fn fallback_is_dual_stack() {
-        // api.ipify.org is IPv4-only; a v4 answer when ipleak gives v6 would kill instantly.
-        assert_eq!(IPIFY, "https://api64.ipify.org");
+    fn both_services_are_ipv4_only() {
+        // Through the VPN, dual-stack services see the server's IPv6, not the IPv4
+        // the user reads on ipleak.net. Both lookups must agree on the family.
+        assert_eq!(IPLEAK, "https://ipv4.ipleak.net/json/");
+        assert_eq!(IPIFY, "https://api.ipify.org");
     }
 
     #[test]

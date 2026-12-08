@@ -1,6 +1,6 @@
 [package]
 name = "vpn-killswitch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Kills chosen programs the moment your VPN drops (Windows and Linux)."
 license = "Apache-2.0"

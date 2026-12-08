@@ -331,7 +331,10 @@ fn update_run(
         Err(e) => return UpdateOutcome::Failed(e),
     };
     if !update::is_newer(&release.tag, VERSION) {
+        // Nothing newer (a release may have been pulled): drop any ready download.
         update::clear_downloads();
+        READY.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let _ = weak.upgrade_in_event_loop(|ui| ui.set_update_version(SharedString::new()));
         return UpdateOutcome::Done("Up to date".into());
     }
     let v = release
@@ -345,9 +348,9 @@ fn update_run(
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_update_notice_only(notice);
                 ui.set_update_version(v.into());
-                // The banner is on the main page, under the Settings overlay.
-                ui.set_settings_open(false);
                 if !notice {
+                    // The banner is on the main page, under the Settings overlay.
+                    ui.set_settings_open(false);
                     show_window(&ui); // it may be hidden in the tray
                 }
             });

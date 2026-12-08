@@ -313,12 +313,13 @@ pub fn restart_into(exe: &Path, new: &Path) -> Result<(), String> {
 }
 
 /// Command line for `cmd`: run the installer, then start the app (the new one, or the old
-/// one with `--update-later` if the install failed or was cancelled).
+/// one with `--update-later` if the install failed or was cancelled). `if errorlevel`
+/// reads msiexec's exit code; `&&`/`||` after `start` would only see that it launched.
 #[cfg(windows)]
 fn msi_cmdline(msi: &Path, exe: &Path) -> String {
     let (msi, exe) = (msi.display(), exe.display());
     format!(
-        r#"/c (start "" /wait msiexec /i "{msi}" /passive /norestart && start "" "{exe}") || start "" "{exe}" --update-later"#
+        r#"/c start "" /wait msiexec /i "{msi}" /passive /norestart & if errorlevel 1 (start "" "{exe}" --update-later) else (start "" "{exe}")"#
     )
 }
 
@@ -359,7 +360,7 @@ mod tests {
     fn msi_cmdline_exact() {
         assert_eq!(
             msi_cmdline(Path::new(r"C:\u\a.msi"), Path::new(r"C:\p\App.exe")),
-            r#"/c (start "" /wait msiexec /i "C:\u\a.msi" /passive /norestart && start "" "C:\p\App.exe") || start "" "C:\p\App.exe" --update-later"#
+            r#"/c start "" /wait msiexec /i "C:\u\a.msi" /passive /norestart & if errorlevel 1 (start "" "C:\p\App.exe" --update-later) else (start "" "C:\p\App.exe")"#
         );
     }
 

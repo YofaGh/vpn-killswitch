@@ -102,7 +102,7 @@ banner, same style as the existing "Trust current DNS" confirm bar:
    temp name, then rename.
 2. Start the new exe with an argument `--updated` and quit the current process normally.
 3. Single instance: the new copy would otherwise see the old one and exit. With
-   `--updated`, the new copy waits (up to ~10 s) for the old copy's instance name to be
+   `--updated`, the new copy waits (up to ~30 s) for the old copy's instance name to be
    free before claiming it — e.g. retry `instance::claim()` until it returns `First`.
 4. On every start, delete a leftover `<exe>.old` if present (Windows).
 5. If any step fails (e.g. folder not writable, or the new exe can't be spawned):
@@ -112,7 +112,9 @@ banner, same style as the existing "Trust current DNS" confirm bar:
 
 **MSI install (Windows):**
 - Start, hidden,
-  `cmd /c (msiexec /i "<msi>" /passive && start "" "<exe>") || start "" "<exe>" --update-later`
+  `cmd /c start "" /wait msiexec /i "<msi>" /passive /norestart & if errorlevel 1 (start "" "<exe>" --update-later) else (start "" "<exe>")`
+  (`if errorlevel` reads msiexec's exit code; `&&`/`||` after `start` would only see that
+  `start` launched it, so a declined UAC would restart without `--update-later`)
   and quit. `/passive` shows only a progress bar and the UAC prompt; either way the app
   starts again. `MajorUpgrade` in the WiX file already replaces the old version.
 - If the user declines UAC or the install fails, the old version starts with

@@ -20,6 +20,9 @@ slint::include_modules!();
 
 type Shared = Arc<Mutex<Config>>;
 
+/// Set when the settings file couldn't be read: saving would overwrite the user's real lists.
+static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 fn to_model(items: &[String]) -> ModelRc<SharedString> {
@@ -38,7 +41,9 @@ fn update(ui: &AppWindow, shared: &Shared, change: impl FnOnce(&mut Config)) {
         change(&mut c);
         c.clone()
     };
-    if let Err(e) = config::save(&config::config_path(), &cfg) {
+    if SAVE_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+        ui.set_message("Settings file could not be read, so changes are not saved. Fix it and restart.".into());
+    } else if let Err(e) = config::save(&config::config_path(), &cfg) {
         ui.set_message(format!("Could not save settings: {e}").into());
     }
     refresh(ui, &cfg);
@@ -188,8 +193,13 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(()); // the running copy shows its window
     };
     let ui = AppWindow::new()?;
-    let shared: Shared = Arc::new(Mutex::new(config::load(&config::config_path())));
-    refresh(&ui, &shared.lock().unwrap());
+    let cfg = config::load(&config::config_path()).unwrap_or_else(|e| {
+        SAVE_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        ui.set_message(format!("{e}. Changes won't be saved until it is fixed and the app restarted.").into());
+        Config::default()
+    });
+    refresh(&ui, &cfg);
+    let shared: Shared = Arc::new(Mutex::new(cfg));
 
     let s = shared.clone();
     let w = ui.as_weak();

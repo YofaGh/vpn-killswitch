@@ -583,9 +583,12 @@ fn should_kill(verdict: &Verdict, protection: bool) -> bool {
 }
 
 /// The kill gate with the leak checks included.
+/// With no active IP nothing is watched, so a leak verdict still in flight doesn't count.
 fn should_kill_any(ip: &Verdict, leaks: &[&LeakVerdict], protection: bool) -> bool {
     should_kill(ip, protection)
-        || protection && leaks.iter().any(|v| matches!(v, LeakVerdict::Leak { .. }))
+        || protection
+            && *ip != Verdict::Idle
+            && leaks.iter().any(|v| matches!(v, LeakVerdict::Leak { .. }))
 }
 
 /// The IP status plus each leak check's part. A leak turns it red, a failed check amber.
@@ -858,21 +861,46 @@ fn wire_window_controls(ui: &AppWindow) {
 }
 
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
-/// Kill every enabled program, protection on or off, then quit.
-fn kill_all_and_exit(shared: &Shared) {
+/// Why "Kill all and exit" must not exit: something it was told to kill still runs.
+fn kill_all_failure(report: &kill::KillReport) -> Option<String> {
+    (!report.failed.is_empty()).then(|| {
+        format!(
+            "Could not kill {}, so the app stays open",
+            report.failed.join(", ")
+        )
+    })
+}
+
+/// Kill every enabled program, protection on or off, then quit. Stays open if a kill failed.
+fn kill_all_and_exit(shared: &Shared, weak: slint::Weak<AppWindow>) {
     let programs = shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .programs
         .clone();
-    // Fails only where the watcher also can't read processes (it says so at start-up).
-    if let Ok(mut sys) = sysinfo::System::new() {
-        let procs = kill::snapshot(&mut sys);
-        kill::kill_matching(&sys, &procs, &programs);
+    let failure = match sysinfo::System::new() {
+        Ok(mut sys) => {
+            let procs = kill::snapshot(&mut sys);
+            kill_all_failure(&kill::kill_matching(&sys, &procs, &programs))
+        }
+        Err(e) => Some(format!(
+            "Could not read processes ({e}), so the app stays open"
+        )),
+    };
+    match failure {
+        None => {
+            let _ = slint::invoke_from_event_loop(|| {
+                let _ = slint::quit_event_loop();
+            });
+        }
+        Some(msg) => {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                show_window(&ui);
+                ui.set_message(msg.as_str().into());
+                log_event(&ui, &msg);
+            });
+        }
     }
-    let _ = slint::invoke_from_event_loop(|| {
-        let _ = slint::quit_event_loop();
-    });
 }
 
 fn build_tray(
@@ -893,13 +921,14 @@ fn build_tray(
     let kill_exit_id = kill_exit.id().clone();
 
     let weak = ui.as_weak();
+    let kill_weak = ui.as_weak();
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         if e.id == show_id {
             let _ = weak.upgrade_in_event_loop(|ui| {
                 show_window(&ui);
             });
         } else if e.id == kill_exit_id {
-            kill_all_and_exit(&shared);
+            kill_all_and_exit(&shared, kill_weak.clone());
         } else if e.id == quit_id {
             let _ = slint::invoke_from_event_loop(|| {
                 let _ = slint::quit_event_loop();
@@ -1016,6 +1045,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         if let Some(e) = removed {
             log_event(&ui, &format!("Removed {} from the whitelist", e.ip));
+            wake_dns(); // drop a stale DNS/IPv6 verdict now, not up to 30 s later
         }
     });
 
@@ -1360,7 +1390,8 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let s = shared.clone();
-    ui.on_kill_all_exit(move || kill_all_and_exit(&s));
+    let w = ui.as_weak();
+    ui.on_kill_all_exit(move || kill_all_and_exit(&s, w.clone()));
 
     // Without a tray the window is the only way back in, so keep going but say so.
     match build_tray(&ui, shared.clone()) {
@@ -1408,6 +1439,34 @@ mod tests {
         assert!(!should_kill(&Verdict::Ok("1.2.3.4".parse().unwrap()), true));
         assert!(!should_kill(&Verdict::Warn("x".into()), true));
         assert!(!should_kill(&Verdict::Idle, true));
+    }
+
+    #[test]
+    fn no_active_ip_ignores_stale_leaks() {
+        let leak = LeakVerdict::Leak {
+            name: "ISP".into(),
+            ip: "9.9.9.9".parse().unwrap(),
+        };
+        assert!(!should_kill_any(&Verdict::Idle, &[&leak], true));
+        let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
+        assert!(should_kill_any(&ok, &[&leak], true));
+    }
+
+    #[test]
+    fn kill_all_stays_open_when_a_kill_fails() {
+        let ok = kill::KillReport {
+            killed: vec!["a.exe".into()],
+            failed: vec![],
+        };
+        assert_eq!(kill_all_failure(&ok), None);
+        let bad = kill::KillReport {
+            killed: vec![],
+            failed: vec!["b.exe".into()],
+        };
+        assert_eq!(
+            kill_all_failure(&bad).as_deref(),
+            Some("Could not kill b.exe, so the app stays open")
+        );
     }
 
     #[test]

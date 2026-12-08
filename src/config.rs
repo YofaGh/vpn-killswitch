@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     /// Off means: keep checking and showing the IP, but never kill.
     pub protection: bool,
-    pub whitelist: Vec<String>,
+    pub whitelist: Vec<WhitelistEntry>,
     pub programs: Vec<Program>,
     /// Window stays above all other windows.
     pub pinned: bool,
@@ -42,6 +42,44 @@ impl Default for Config {
             trusted_dns: Vec::new(),
             ipv6_check: false,
             auto_update: true,
+        }
+    }
+}
+
+/// A whitelisted public IP; switched off, it no longer counts as "VPN on".
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(from = "WhitelistFile")]
+pub struct WhitelistEntry {
+    pub ip: String,
+    pub enabled: bool,
+}
+
+impl WhitelistEntry {
+    pub fn new(ip: impl Into<String>) -> Self {
+        WhitelistEntry {
+            ip: ip.into(),
+            enabled: true,
+        }
+    }
+}
+
+/// Older versions stored whitelist entries as plain strings.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WhitelistFile {
+    Ip(String),
+    Full {
+        ip: String,
+        #[serde(default = "yes")]
+        enabled: bool,
+    },
+}
+
+impl From<WhitelistFile> for WhitelistEntry {
+    fn from(w: WhitelistFile) -> Self {
+        match w {
+            WhitelistFile::Ip(ip) => WhitelistEntry::new(ip),
+            WhitelistFile::Full { ip, enabled } => WhitelistEntry { ip, enabled },
         }
     }
 }
@@ -199,7 +237,13 @@ mod tests {
         let path = dir.path().join("sub").join("config.json");
         let cfg = Config {
             protection: false,
-            whitelist: vec!["1.2.3.4".into()],
+            whitelist: vec![
+                WhitelistEntry::new("1.2.3.4"),
+                WhitelistEntry {
+                    ip: "5.6.7.8".into(),
+                    enabled: false,
+                },
+            ],
             programs: vec![Program {
                 name: "*tele*".into(),
                 enabled: false,
@@ -228,7 +272,10 @@ mod tests {
             "\u{feff}{\"whitelist\":[\"1.2.3.4\"],\"programs\":[]}",
         )
         .unwrap();
-        assert_eq!(load(&path).unwrap().whitelist, vec!["1.2.3.4".to_string()]);
+        assert_eq!(
+            load(&path).unwrap().whitelist,
+            vec![WhitelistEntry::new("1.2.3.4")]
+        );
     }
 
     #[test]
@@ -300,6 +347,25 @@ mod tests {
         std::fs::write(&path, r#"{"whitelist":["1.2.3.4"]}"#).unwrap();
         let cfg = load(&path).unwrap();
         assert_eq!((cfg.whitelist.len(), cfg.programs.len()), (1, 0));
+    }
+
+    #[test]
+    fn whitelist_mixed_forms_load() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"whitelist":["1.2.3.4",{"ip":"5.6.7.8","enabled":false},{"ip":"9.9.9.9"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.whitelist,
+            vec![
+                WhitelistEntry::new("1.2.3.4"),
+                WhitelistEntry {
+                    ip: "5.6.7.8".into(),
+                    enabled: false,
+                },
+                WhitelistEntry::new("9.9.9.9"),
+            ]
+        );
     }
 
     #[test]

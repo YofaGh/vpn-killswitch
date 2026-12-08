@@ -177,6 +177,8 @@ fn agent(global: Option<Duration>) -> Result<ureq::Agent, String> {
     Ok(ureq::Agent::config_builder()
         .timeout_global(global)
         .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_recv_body(Some(Duration::from_secs(15 * 60)))
         .proxy(proxy)
         .build()
         .into())
@@ -279,8 +281,10 @@ pub fn fetch(release: &Release, asset: &str) -> Result<PathBuf, String> {
 pub fn restart_into(exe: &Path, new: &Path) -> Result<(), String> {
     replace_exe(exe, new).map_err(|e| e.to_string())?;
     if let Err(e) = std::process::Command::new(exe).arg("--updated").spawn() {
-        let _ = undo_replace(exe);
-        return Err(e.to_string());
+        return Err(match undo_replace(exe) {
+            Ok(()) => e.to_string(),
+            Err(u) => format!("{e}; restoring the old version also failed: {u}"),
+        });
     }
     Ok(())
 }

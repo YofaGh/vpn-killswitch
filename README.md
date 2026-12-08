@@ -33,7 +33,7 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Protection switch** to pause killing while still watching, plus an on/off switch per program.
 - **Log** of kills, VPN drops and reconnects, and your changes.
 - **Pin on top**, a **settings page** with light, dark or auto theme, and a compact custom title bar.
-- **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No installer, no admin rights, no telemetry: the only network calls are the IP checks.
+- **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No admin rights needed to run it (an MSI installer is optional), and no telemetry. The network calls are the IP checks and a daily update check to GitHub, which you can turn off.
 
 ## Install
 
@@ -43,7 +43,7 @@ Everything is on the [latest release](https://github.com/YofaGh/vpn-killswitch/r
 
 Pick one:
 
-- **Installer:** download and run `VPNKillSwitch.msi`. It installs to Program Files and adds a Start menu entry. It asks for admin rights once, to install; the app itself runs without them. Update by running a newer MSI, and uninstall from **Settings → Apps**.
+- **Installer:** download and run `VPNKillSwitch.msi`. It installs to Program Files and adds a Start menu entry. It asks for admin rights once, to install; the app itself runs without them. The app updates itself (see Settings below), or run a newer MSI by hand. Uninstall from **Settings → Apps**.
 - **One command, no admin rights:** in PowerShell, run
 
   ```powershell
@@ -119,6 +119,14 @@ The IP is looked up over IPv4 at `ipv4.ipleak.net`, with `api.ipify.org` as a fa
 
 Saved to `%APPDATA%\vpn-killswitch\config.json` on Windows, or `~/.config/vpn-killswitch/config.json` on Linux, after every change. A damaged file is set aside as `config.json.bad` instead of being overwritten.
 
+### Updates
+
+The app checks `https://api.github.com/repos/YofaGh/vpn-killswitch/releases/latest` 5 seconds after it starts, then every 24 hours, through the system proxy like the IP checks. Turn this off in **Settings → Updates** ("Check for updates automatically"). The **Check for updates** button there works either way.
+
+A newer release is downloaded in the background and checked against its `.sha256`. Then a bar asks **Install now** or **Later**. Install now closes the app for a few seconds and starts the new version. Programs are not protected during that time. MSI installs update through the MSI, with one Windows admin prompt. Script installs and portable copies replace the exe in place.
+
+Copies you built yourself (without the release workflow) only show "Version X is available" with a link to the releases page. They never replace themselves.
+
 ## Build from source
 
 Needs [Rust](https://rustup.rs) (stable). On Linux also install the fontconfig headers, e.g. `sudo apt install libfontconfig1-dev pkg-config` on Ubuntu or Debian.
@@ -146,6 +154,8 @@ GitHub Actions checks that the tag matches `Cargo.toml`, runs the tests, and pub
 - `VPNKillSwitch` for Linux
 - `install.ps1`, `install.sh` and the icon they use
 - a `.sha256` checksum for each build
+
+The workflow builds with `VKS_OFFICIAL=1`. Only those builds can update themselves.
 
 Every push and pull request also runs formatting, clippy, the tests, and a release build on both systems, plus the MSI on Windows. To build the MSI yourself, install [WiX Toolset v3](https://github.com/wixtoolset/wix3/releases) and run `installer\build-msi.ps1` after `cargo build --release`.
 

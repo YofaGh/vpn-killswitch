@@ -30,7 +30,7 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Safe by design.** Patterns need at least 3 letters, nothing can match core Windows processes (Explorer, svchost, …), and the app never kills itself. Each row shows how many processes it would kill *right now*.
 - **Protection switch** to pause killing while still watching, plus an on/off switch per program.
 - **Log** of kills, VPN drops and reconnects, and your changes.
-- **Pin on top**, **light, dark or auto theme**, and a title bar that blends into the window.
+- **Pin on top**, **light, dark or auto theme**, and a compact custom title bar.
 - **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No installer, no admin rights, no telemetry: the only network calls are the IP checks.
 
 ## Download
@@ -42,7 +42,7 @@ Get `VPNKillSwitch.exe` from the [latest release](https://github.com/YofaGh/vpn-
 ## Quick start
 
 1. Turn your VPN on.
-2. Click **Add my current IP** and confirm. Repeat for each server you use.
+2. Click **My IP** and confirm. Repeat for each server you use.
 3. Add the programs that must never run without the VPN, e.g. `telegram.exe` or `*torrent*`.
 4. Close the window. The app keeps protecting you from the tray; the tray icon is green, red, amber or grey like the status dot. **Quit** from the tray stops protection.
 

@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, ListView, GroupBox, HorizontalBox, VerticalBox, Palette, Switch } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, Palette, Switch } from "std-widgets.slint";
 
 export struct ProgramRow {
     name: string,
@@ -7,22 +7,149 @@ export struct ProgramRow {
     running: int, // processes it would kill right now; -1 = not counted yet
 }
 
+// Windows 11's own icon font, so the title bar buttons match the system's.
+global Icons {
+    out property <string> font: "Segoe Fluent Icons";
+    out property <string> minimize: "\u{E921}";
+    out property <string> maximize: "\u{E922}";
+    out property <string> restore: "\u{E923}";
+    out property <string> close: "\u{E8BB}";
+    out property <string> pin: "\u{E718}";
+    out property <string> pinned: "\u{E840}";
+    out property <string> light: "\u{E706}";
+    out property <string> dark: "\u{E708}";
+    out property <string> auto: "\u{E770}";
+    out property <string> add: "\u{E710}";
+    out property <string> remove: "\u{E711}";
+}
+
+global Ink {
+    out property <color> primary: Palette.foreground;
+    out property <color> secondary: Palette.foreground.with-alpha(0.72);
+    out property <color> muted: Palette.foreground.with-alpha(0.5);
+    out property <color> hover: Palette.foreground.with-alpha(0.07);
+    out property <color> press: Palette.foreground.with-alpha(0.11);
+    out property <color> hairline: Palette.foreground.with-alpha(0.09);
+    out property <color> raised: Palette.foreground.with-alpha(0.035);
+    out property <string> mono: "Cascadia Mono";
+}
+
+// Square, flat, icon-only button for the title bar.
+component CaptionButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> danger;
+    in property <bool> active;
+    callback clicked;
+    width: 46px;
+    height: 32px;
+    background: ta.pressed ? (danger ? #c42b1c.darker(0.1) : Ink.press) : ta.has-hover ? (danger ? #c42b1c : Ink.hover) : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    Text {
+        text: glyph;
+        font-family: Icons.font;
+        font-size: 10px;
+        color: danger && ta.has-hover ? white : active ? Palette.accent-background : Ink.primary;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Small flat icon button for rows and inputs.
+component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <length> size: 28px;
+    in property <bool> outlined;
+    callback clicked;
+    width: size;
+    height: size;
+    border-radius: 6px;
+    border-width: outlined ? 1px : 0;
+    border-color: Ink.hairline;
+    background: ta.pressed ? Ink.press : ta.has-hover ? Ink.hover : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    Text {
+        text: glyph;
+        font-family: Icons.font;
+        font-size: 12px;
+        color: ta.has-hover ? Ink.primary : Ink.secondary;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Compact outlined text button, same height as the inputs.
+component TextButton inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Ink.hairline;
+    background: ta.pressed ? Ink.press : ta.has-hover ? Ink.hover : transparent;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            color: Ink.primary;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Invisible strip on the window edge that starts a native resize.
+component Grip inherits TouchArea {
+    in property <string> edge;
+    callback resize(string);
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            resize(edge);
+        }
+    }
+}
+
+component SectionLabel inherits Text {
+    font-size: 12px;
+    font-weight: 500;
+    color: Ink.secondary;
+}
+
+component Empty inherits Text {
+    font-size: 12px;
+    color: Ink.muted;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
 export component AppWindow inherits Window {
     title: "VPN Kill Switch";
     icon: @image-url("icon.svg");
-    // Read by Rust to paint the native title bar the same colour.
+    no-frame: true;
+    default-font-size: 13px;
+    background: Palette.background;
+    // Read by Rust to colour the window border.
     out property <color> background-color: Palette.background;
     out property <color> text-color: Palette.foreground;
-    preferred-width: 860px;
-    preferred-height: 600px;
-    min-width: 620px;
-    min-height: 420px;
+    preferred-width: 760px;
+    preferred-height: 500px;
+    min-width: 560px;
+    min-height: 380px;
 
     in property <[string]> whitelist;
     in property <[ProgramRow]> programs;
     in-out property <bool> protection: true;
     in-out property <bool> pinned: false;
     in-out property <string> theme: "system"; // system | light | dark
+    in property <bool> maximized;
     always-on-top: pinned;
     in property <string> status-text: "Starting…";
     in property <string> status-kind: "idle"; // ok | off | idle | warn
@@ -42,154 +169,310 @@ export component AppWindow inherits Window {
     callback set-protection(bool);
     callback set-pinned(bool);
     callback set-theme(string);
+    callback set-program-enabled(int, bool);
+    callback set-program-children(int, bool);
+    callback start-drag();
+    callback start-resize(string);
+    callback minimize();
+    callback toggle-maximize();
+    callback close-window();
 
     // Rust calls this after setting `theme` from the saved settings.
     public function apply-theme() {
         Palette.color-scheme = theme == "light" ? ColorScheme.light : theme == "dark" ? ColorScheme.dark : ColorScheme.unknown;
     }
-    callback set-program-enabled(int, bool);
-    callback set-program-children(int, bool);
 
-    VerticalBox {
-        HorizontalBox {
-            Rectangle {
-                width: 14px;
-                height: 14px;
-                border-radius: 7px;
-                y: (parent.height - self.height) / 2;
-                background: status-kind == "ok" ? #2e9d4d : status-kind == "off" ? #d93a3a : status-kind == "warn" ? #e0a020 : #8a8a8a;
-            }
-            Text {
-                text: status-text;
-                font-size: 15px;
-                font-weight: 600;
-                vertical-alignment: center;
-                wrap: word-wrap;
-                horizontal-stretch: 1;
-            }
-            Button {
-                icon: @image-url("pin.svg");
-                colorize-icon: true;
-                text: pinned ? "Pinned" : "Pin";
-                checkable: true;
-                checked <=> root.pinned;
-                accessible-label: "Keep the window on top of other windows";
-                clicked => { set-pinned(self.checked); }
-            }
-            Button {
-                icon: @image-url("theme.svg");
-                colorize-icon: true;
-                text: theme == "light" ? "Light" : theme == "dark" ? "Dark" : "Auto";
-                accessible-label: "Theme: auto, light or dark";
-                clicked => {
-                    theme = theme == "system" ? "light" : theme == "light" ? "dark" : "system";
-                    apply-theme();
-                    set-theme(theme);
+    property <color> status-color: status-kind == "ok" ? #2e9d4d : status-kind == "off" ? #d93a3a : status-kind == "warn" ? #d99a1c : #8a8a8a;
+    property <bool> dark-bg: Palette.background.red < 128;
+
+    VerticalLayout {
+        // Title bar: drag anywhere that isn't a button; double-click maximizes (handled in Rust).
+        Rectangle {
+            height: 32px;
+            TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        start-drag();
+                    }
                 }
             }
-            Switch {
-                text: "Protection";
-                checked <=> root.protection;
-                toggled => { set-protection(self.checked); }
+            HorizontalLayout {
+                padding-left: 12px;
+                spacing: 8px;
+                Image {
+                    source: @image-url("icon.svg");
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                }
+                Text {
+                    text: "VPN Kill Switch";
+                    font-size: 12px;
+                    color: Ink.secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 0;
+                    CaptionButton {
+                        glyph: pinned ? Icons.pinned : Icons.pin;
+                        label: pinned ? "Unpin" : "Keep on top";
+                        active: pinned;
+                        clicked => {
+                            pinned = !pinned;
+                            set-pinned(pinned);
+                        }
+                    }
+                    CaptionButton {
+                        glyph: theme == "light" ? Icons.light : theme == "dark" ? Icons.dark : Icons.auto;
+                        label: "Theme: " + (theme == "system" ? "auto" : theme);
+                        clicked => {
+                            theme = theme == "system" ? "light" : theme == "light" ? "dark" : "system";
+                            apply-theme();
+                            set-theme(theme);
+                        }
+                    }
+                    CaptionButton {
+                        glyph: Icons.minimize;
+                        label: "Minimize";
+                        clicked => { minimize(); }
+                    }
+                    CaptionButton {
+                        glyph: maximized ? Icons.restore : Icons.maximize;
+                        label: maximized ? "Restore" : "Maximize";
+                        clicked => { toggle-maximize(); }
+                    }
+                    CaptionButton {
+                        glyph: Icons.close;
+                        label: "Close to tray";
+                        danger: true;
+                        clicked => { close-window(); }
+                    }
+                }
             }
         }
 
-        HorizontalBox {
-            padding: 0;
-            GroupBox {
-                title: "Whitelist IPs";
-                width: 40%;
-                VerticalBox {
-                    padding: 0;
-                    ListView {
-                        vertical-stretch: 1;
-                        min-height: 120px;
-                        for ip[i] in whitelist: HorizontalLayout {
-                            padding-left: 6px;
-                            spacing: 6px;
-                            Text { text: ip; vertical-alignment: center; horizontal-stretch: 1; }
-                            Button { text: "×"; clicked => { remove-ip(i); } }
+        VerticalLayout {
+            padding: 12px;
+            padding-top: 4px;
+            spacing: 12px;
+
+            // Status: the one thing on screen that carries colour.
+            Rectangle {
+                border-radius: 8px;
+                background: Ink.raised;
+                border-width: 1px;
+                border-color: Ink.hairline;
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    spacing: 10px;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 9px;
+                        background: status-color.with-alpha(0.22);
+                        Rectangle {
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: status-color;
                         }
                     }
-                    HorizontalBox {
-                        padding: 0;
+                    Text {
+                        text: status-text;
+                        font-size: 14px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                    Switch {
+                        text: "Protection";
+                        checked <=> root.protection;
+                        toggled => { set-protection(self.checked); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: 38%;
+                    spacing: 8px;
+                    SectionLabel { text: "Whitelist"; }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 96px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Ink.hairline;
+                        clip: true;
+                        if whitelist.length == 0: Empty { text: "No IPs yet"; }
+                        ListView {
+                            for ip[i] in whitelist: HorizontalLayout {
+                                height: 32px;
+                                padding-left: 12px;
+                                padding-right: 4px;
+                                Text {
+                                    text: ip;
+                                    font-family: Ink.mono;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                IconButton {
+                                    glyph: Icons.remove;
+                                    label: "Remove " + ip;
+                                    y: 2px;
+                                    clicked => { remove-ip(i); }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
                         ip-input := LineEdit {
-                            placeholder-text: "IP shown on ipleak.net";
+                            placeholder-text: "IP from ipleak.net";
                             accepted(t) => { add-ip(t); }
                         }
-                        Button { text: "Add"; clicked => { add-ip(ip-input.text); } }
-                    }
-                    Button { text: "Add my current IP"; clicked => { add-current-ip(); } }
-                }
-            }
-            GroupBox {
-                title: "Programs to kill";
-                width: 60%;
-                VerticalBox {
-                    padding: 0;
-                    ListView {
-                        vertical-stretch: 1;
-                        min-height: 120px;
-                        for row[i] in programs: HorizontalLayout {
-                            padding-left: 6px;
-                            spacing: 8px;
-                            Switch {
-                                checked: row.enabled;
-                                toggled => { set-program-enabled(i, self.checked); }
-                            }
-                            Text {
-                                text: row.name;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                                opacity: row.enabled ? 1 : 0.5;
-                            }
-                            CheckBox {
-                                text: "children";
-                                checked: row.children;
-                                toggled => { set-program-children(i, self.checked); }
-                            }
-                            Text {
-                                text: row.running < 0 ? "…" : row.running + " running";
-                                vertical-alignment: center;
-                                min-width: 70px;
-                                horizontal-alignment: right;
-                                color: row.running > 0 ? #2e9d4d : Palette.foreground;
-                            }
-                            Button { text: "×"; clicked => { remove-program(i); } }
+                        IconButton {
+                            glyph: Icons.add;
+                            label: "Add IP";
+                            size: 32px;
+                            outlined: true;
+                            clicked => { add-ip(ip-input.text); }
+                        }
+                        TextButton {
+                            text: "My IP";
+                            accessible-label: "Add my current IP";
+                            clicked => { add-current-ip(); }
                         }
                     }
-                    HorizontalBox {
-                        padding: 0;
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    SectionLabel { text: "Programs to kill"; }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 96px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Ink.hairline;
+                        clip: true;
+                        if programs.length == 0: Empty { text: "No programs yet"; }
+                        ListView {
+                            for row[i] in programs: HorizontalLayout {
+                                height: 36px;
+                                padding-left: 8px;
+                                padding-right: 4px;
+                                spacing: 8px;
+                                Switch {
+                                    checked: row.enabled;
+                                    accessible-label: (row.enabled ? "Disable " : "Enable ") + row.name;
+                                    toggled => { set-program-enabled(i, self.checked); }
+                                }
+                                Text {
+                                    text: row.name;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    color: row.enabled ? Ink.primary : Ink.muted;
+                                }
+                                CheckBox {
+                                    text: "Children";
+                                    checked: row.children;
+                                    toggled => { set-program-children(i, self.checked); }
+                                }
+                                Text {
+                                    text: row.running < 0 ? "…" : row.running + " running";
+                                    font-size: 12px;
+                                    width: 64px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                    color: row.running > 0 ? Ink.primary : Ink.muted;
+                                }
+                                IconButton {
+                                    glyph: Icons.remove;
+                                    label: "Remove " + row.name;
+                                    y: 4px;
+                                    clicked => { remove-program(i); }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
                         program-input := LineEdit {
-                            placeholder-text: "telegram.exe, or *telegram* (contains)";
+                            placeholder-text: "telegram.exe or *telegram*";
                             accepted(t) => { add-program(t); }
                         }
-                        Button { text: "Add"; clicked => { add-program(program-input.text); } }
+                        IconButton {
+                            glyph: Icons.add;
+                            label: "Add program";
+                            size: 32px;
+                            outlined: true;
+                            clicked => { add-program(program-input.text); }
+                        }
                     }
                 }
             }
-        }
 
-        if pending-ip != "": HorizontalBox {
-            Text { text: "Add " + pending-ip + " to the whitelist?"; vertical-alignment: center; horizontal-stretch: 1; }
-            Button { text: "Yes"; primary: true; clicked => { confirm-add(); } }
-            Button { text: "No"; clicked => { cancel-add(); } }
-        }
-        if message != "": Text { text: message; wrap: word-wrap; color: #c0392b; }
+            if pending-ip != "": HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Add " + pending-ip + " to the whitelist?";
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button { text: "Add"; primary: true; clicked => { confirm-add(); } }
+                Button { text: "Cancel"; clicked => { cancel-add(); } }
+            }
+            if message != "": Text {
+                text: message;
+                wrap: word-wrap;
+                color: dark-bg ? #f0857b : #b3261e;
+            }
 
-        GroupBox {
-            title: "Log";
-            vertical-stretch: 0;
-            ListView {
-                height: 96px;
-                for line in log: Text {
-                    text: line;
-                    font-size: 12px;
-                    overflow: elide;
-                    color: Palette.foreground.with-alpha(0.75);
+            VerticalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                SectionLabel { text: "Log"; }
+                Rectangle {
+                    height: 76px;
+                    border-radius: 8px;
+                    background: Ink.raised;
+                    clip: true;
+                    if log.length == 0: Empty { text: "Nothing yet"; }
+                    ListView {
+                        for line in log: Text {
+                            text: line;
+                            x: 8px;
+                            height: 18px;
+                            font-family: Ink.mono;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            color: Ink.secondary;
+                        }
+                    }
                 }
             }
         }
     }
+
+    // Resize grips along the edges (the frameless window has no native border).
+    if !maximized: Grip { edge: "n"; x: 8px; y: 0; width: parent.width - 16px; height: 4px; mouse-cursor: ns-resize; resize(d) => { start-resize(d); } }
+    if !maximized: Grip { edge: "s"; x: 8px; y: parent.height - 4px; width: parent.width - 16px; height: 4px; mouse-cursor: ns-resize; resize(d) => { start-resize(d); } }
+    if !maximized: Grip { edge: "w"; x: 0; y: 8px; width: 4px; height: parent.height - 16px; mouse-cursor: ew-resize; resize(d) => { start-resize(d); } }
+    if !maximized: Grip { edge: "e"; x: parent.width - 4px; y: 8px; width: 4px; height: parent.height - 16px; mouse-cursor: ew-resize; resize(d) => { start-resize(d); } }
+    if !maximized: Grip { edge: "nw"; x: 0; y: 0; width: 8px; height: 8px; mouse-cursor: nwse-resize; resize(d) => { start-resize(d); } }
+    if !maximized: Grip { edge: "ne"; x: parent.width - 8px; y: 0; width: 8px; height: 8px; mouse-cursor: nesw-resize; resize(d) => { start-resize(d); } }
+    if !maximized: Grip { edge: "sw"; x: 0; y: parent.height - 8px; width: 8px; height: 8px; mouse-cursor: nesw-resize; resize(d) => { start-resize(d); } }
+    if !maximized: Grip { edge: "se"; x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px; mouse-cursor: nwse-resize; resize(d) => { start-resize(d); } }
 }

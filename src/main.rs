@@ -360,6 +360,63 @@ fn blend_titlebar_soon(ui: &AppWindow) {
     attempt(ui.as_weak(), 40);
 }
 
+/// Title bar buttons, dragging and edge resizing for the frameless window.
+fn wire_window_controls(ui: &AppWindow) {
+    use slint::winit_030::{WinitWindowAccessor, winit::window::ResizeDirection};
+    use std::time::Instant;
+
+    fn toggle_maximize(ui: &AppWindow) {
+        let max = !ui.window().is_maximized();
+        ui.window().set_maximized(max);
+        ui.set_maximized(max);
+    }
+
+    let w = ui.as_weak();
+    let last_press = std::cell::Cell::new(None::<Instant>);
+    ui.on_start_drag(move || {
+        let ui = w.unwrap();
+        // shortcut: fixed 500 ms double-click window, not the user's system setting.
+        let double = last_press
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        last_press.set(if double { None } else { Some(Instant::now()) });
+        if double {
+            toggle_maximize(&ui);
+        } else {
+            ui.window().with_winit_window(|win| win.drag_window());
+            // Dragging a maximized window off the top restores it.
+            ui.set_maximized(ui.window().is_maximized());
+        }
+    });
+
+    let w = ui.as_weak();
+    ui.on_start_resize(move |edge| {
+        let dir = match edge.as_str() {
+            "n" => ResizeDirection::North,
+            "s" => ResizeDirection::South,
+            "w" => ResizeDirection::West,
+            "e" => ResizeDirection::East,
+            "nw" => ResizeDirection::NorthWest,
+            "ne" => ResizeDirection::NorthEast,
+            "sw" => ResizeDirection::SouthWest,
+            _ => ResizeDirection::SouthEast,
+        };
+        w.unwrap()
+            .window()
+            .with_winit_window(|win| win.drag_resize_window(dir));
+    });
+
+    let w = ui.as_weak();
+    ui.on_minimize(move || w.unwrap().window().set_minimized(true));
+    let w = ui.as_weak();
+    ui.on_toggle_maximize(move || toggle_maximize(&w.unwrap()));
+    // Close hides to the tray, like the native close did; protection keeps running.
+    let w = ui.as_weak();
+    ui.on_close_window(move || {
+        let _ = w.unwrap().hide();
+    });
+}
+
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
 fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -597,6 +654,8 @@ fn main() -> Result<(), slint::PlatformError> {
         update(&ui, &s, |c| c.theme = theme.to_string());
         blend_titlebar_soon(&ui); // the bar must follow the new background
     });
+
+    wire_window_controls(&ui);
 
     let weak = ui.as_weak();
     std::thread::spawn(move || watch(weak, shared));

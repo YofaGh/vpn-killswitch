@@ -1,5 +1,5 @@
-//! Blend the native Windows title bar into the app: same colour as the window, title in its text colour.
-//! The bar itself stays, so snapping, dragging and shortcuts keep working.
+//! Window chrome for the frameless window: the app draws its own title bar, Windows
+//! still draws the border, rounded corners and shadow; this sets their colours.
 
 /// Win32 COLORREF is 0x00BBGGRR.
 pub fn colorref(r: u8, g: u8, b: u8) -> u32 {
@@ -12,13 +12,19 @@ pub fn is_dark(r: u8, g: u8, b: u8) -> bool {
     (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000 < 128
 }
 
-/// Paint the title bar in `bg` with the title in `fg`.
+/// A hairline: `bg` moved 12% toward `fg`, per channel.
+pub fn hairline(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> (u8, u8, u8) {
+    let mix = |b: u8, f: u8| (i32::from(b) + (i32::from(f) - i32::from(b)) * 12 / 100) as u8;
+    (mix(bg.0, fg.0), mix(bg.1, fg.1), mix(bg.2, fg.2))
+}
+
+/// Dark mode, rounded corners and a hairline border in the app's colours.
 /// Returns false if the native window doesn't exist yet (try again later).
 pub fn blend(window: &slint::Window, bg: slint::Color, fg: slint::Color) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DwmSetWindowAttribute,
+        DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
     };
 
     let handle = window.window_handle();
@@ -32,16 +38,20 @@ pub fn blend(window: &slint::Window, bg: slint::Color, fg: slint::Color) -> bool
 
     let (r, g, b) = (bg.red(), bg.green(), bg.blue());
     let dark = i32::from(is_dark(r, g, b));
-    let colour = colorref(r, g, b);
-    // Purely cosmetic: failures (e.g. Windows 10 lacks CAPTION_COLOR) just leave the default bar.
+    let (lr, lg, lb) = hairline((r, g, b), (fg.red(), fg.green(), fg.blue()));
+    let border = colorref(lr, lg, lb);
+    let round = DWMWCP_ROUND;
+    // Purely cosmetic: failures (e.g. on Windows 10) just leave the defaults.
     unsafe {
         let set = |attr: i32, value: *const u32| {
             DwmSetWindowAttribute(hwnd, attr as u32, value.cast(), 4)
         };
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast());
-        set(DWMWA_CAPTION_COLOR, &colour);
-        set(DWMWA_BORDER_COLOR, &colour);
-        set(DWMWA_TEXT_COLOR, &colorref(fg.red(), fg.green(), fg.blue()));
+        set(
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&round as *const i32).cast(),
+        );
+        set(DWMWA_BORDER_COLOR, &border);
     }
     true
 }
@@ -53,6 +63,15 @@ mod tests {
     #[test]
     fn colorref_is_bgr() {
         assert_eq!(colorref(0x11, 0x22, 0x33), 0x0033_2211);
+    }
+
+    #[test]
+    fn hairline_is_a_small_step_toward_text() {
+        assert_eq!(
+            hairline((0x1c, 0x1c, 0x1c), (0xff, 0xff, 0xff)),
+            (0x37, 0x37, 0x37)
+        );
+        assert_eq!(hairline((0xfa, 0xfa, 0xfa), (0, 0, 0)), (0xdc, 0xdc, 0xdc));
     }
 
     #[test]

@@ -97,6 +97,72 @@ pub fn asset_name(kind: Kind) -> Option<&'static str> {
     }
 }
 
+/// Lowercase hex SHA-256 of a file, streamed.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// True when the file exists and its SHA-256 equals `want`.
+pub fn verify(path: &Path, want: &str) -> bool {
+    sha256_file(path).is_ok_and(|h| h == want)
+}
+
+/// `<exe>` with `.old` / `.new` appended to its file name.
+fn sibling(exe: &Path, suffix: &str) -> PathBuf {
+    let mut name = exe.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Swap `new` in as `exe`, keeping the previous one as `<exe>.old`. Works on a running
+/// executable: it is renamed away, never deleted or overwritten.
+pub fn replace_exe(exe: &Path, new: &Path) -> std::io::Result<()> {
+    let (old, staged) = (sibling(exe, ".old"), sibling(exe, ".new"));
+    if let Err(e) = stage(new, &staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&old);
+    if let Err(e) = std::fs::rename(exe, &old) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&staged, exe) {
+        let _ = std::fs::rename(&old, exe);
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn stage(new: &Path, staged: &Path) -> std::io::Result<()> {
+    std::fs::copy(new, staged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Put `<exe>.old` back over `exe` (the new copy could not be started).
+pub fn undo_replace(exe: &Path) -> std::io::Result<()> {
+    std::fs::rename(sibling(exe, ".old"), exe)
+}
+
+/// Delete `<exe>.old`, ignoring errors.
+pub fn remove_old(exe: &Path) {
+    let _ = std::fs::remove_file(sibling(exe, ".old"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,7 +198,7 @@ mod tests {
         assert!(parse_release("not json").is_none());
     }
     #[test]
-    fn sha256_file() {
+    fn sha256_text_parse() {
         let h = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
         assert_eq!(
             parse_sha256(&format!("{h}  VPNKillSwitch.exe\r\n")),
@@ -175,5 +241,49 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(asset_name(Kind::Replace), Some("VPNKillSwitch"));
         assert_eq!(asset_name(Kind::NoticeOnly), None);
+    }
+    #[test]
+    fn hash_known() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a");
+        std::fs::write(&f, "abc").unwrap();
+        assert_eq!(
+            sha256_file(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+    #[test]
+    fn verify_rejects_mismatch() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a");
+        std::fs::write(&f, "abd").unwrap();
+        assert!(!verify(
+            &f,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ));
+        assert!(!verify(&d.path().join("missing"), "00"));
+    }
+    #[test]
+    fn replace_swaps_and_keeps_old() {
+        let d = tempfile::tempdir().unwrap();
+        let (exe, new) = (d.path().join("app"), d.path().join("dl"));
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+        replace_exe(&exe, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        undo_replace(&exe).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        replace_exe(&exe, &new).unwrap();
+        remove_old(&exe);
+        assert!(!d.path().join("app.old").exists());
+    }
+    #[test]
+    fn replace_fails_leaves_original() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("app");
+        std::fs::write(&exe, "old").unwrap();
+        assert!(replace_exe(&exe, &d.path().join("missing")).is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        remove_old(&exe); // no .old: must not panic
     }
 }

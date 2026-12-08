@@ -10,11 +10,11 @@ mod kill;
 mod lookup;
 mod proxy;
 mod titlebar;
-#[allow(dead_code)]
 mod update;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -280,6 +280,199 @@ fn leak_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mps
         // Drain extra wakes so several quick changes cause one test.
         if wake.recv_timeout(DNS_INTERVAL).is_ok() {
             while wake.try_recv().is_ok() {}
+        }
+    }
+}
+
+/// This build's version, shown in the Updates section.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const UPDATE_FIRST: Duration = Duration::from_secs(5);
+const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Wakes the update thread; `true` = a manual check from the button.
+static UPDATE_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> = std::sync::OnceLock::new();
+/// A downloaded, verified update waiting for Install now.
+static READY: Mutex<Option<(update::Kind, PathBuf)>> = Mutex::new(None);
+
+/// Program Files folders (Windows), without empty values or trailing slashes.
+fn program_files() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    ["ProgramFiles", "ProgramW6432"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim_end_matches(['\\', '/']).to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// What one update run ended with.
+enum UpdateOutcome {
+    /// Status text to keep showing.
+    Done(String),
+    /// Something failed; the text is the error.
+    Failed(String),
+}
+
+/// One check, and a download when there is something installable. Banner and log
+/// lines go to the UI thread; the caller decides what the status line shows at the end.
+fn update_run(
+    weak: &slint::Weak<AppWindow>,
+    status: &impl Fn(String),
+    show: bool,
+) -> UpdateOutcome {
+    let log = |line: String| {
+        let _ = weak.upgrade_in_event_loop(move |ui| log_event(&ui, &line));
+    };
+    let release = match update::check() {
+        Ok(r) => r,
+        Err(e) => return UpdateOutcome::Failed(e),
+    };
+    if !update::is_newer(&release.tag, VERSION) {
+        return UpdateOutcome::Done("Up to date".into());
+    }
+    let v = release
+        .tag
+        .strip_prefix('v')
+        .unwrap_or(&release.tag)
+        .to_string();
+    let banner = |notice: bool| {
+        if show {
+            let v = v.clone();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_update_notice_only(notice);
+                ui.set_update_version(v.into());
+            });
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return UpdateOutcome::Failed(e.to_string()),
+    };
+    let kind = update::install_kind(update::OFFICIAL, &exe, &program_files());
+    let Some(asset) = update::asset_name(kind) else {
+        banner(true);
+        return UpdateOutcome::Done(format!("Version {v} is available"));
+    };
+    log(format!("Update v{v} found, downloading"));
+    status(format!("Downloading v{v}…"));
+    match update::fetch(&release, asset) {
+        Ok(path) => {
+            log(format!("Update v{v} ready"));
+            *READY.lock().unwrap_or_else(|p| p.into_inner()) = Some((kind, path));
+            banner(false);
+            UpdateOutcome::Done(format!("Version {v} is ready"))
+        }
+        Err(e) => UpdateOutcome::Failed(e),
+    }
+}
+
+/// Background loop for update checks: 5 s after start, then every 24 h, or when the
+/// button asks. `quiet` (after a failed install) keeps the first automatic run from
+/// showing the banner.
+fn update_watch(
+    weak: slint::Weak<AppWindow>,
+    shared: Shared,
+    wake: std::sync::mpsc::Receiver<bool>,
+    mut quiet: bool,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+    let status = |state: String| {
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_update_status(format!("Version {VERSION} · {state}").into());
+        });
+    };
+    let mut next_auto = Instant::now() + UPDATE_FIRST;
+    // Status shown when an automatic run fails silently.
+    let mut resting: Option<String> = None;
+    loop {
+        let manual = match wake.recv_timeout(next_auto.saturating_duration_since(Instant::now())) {
+            Ok(mut manual) => {
+                while let Ok(m) = wake.try_recv() {
+                    manual |= m;
+                }
+                manual
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                next_auto = Instant::now() + UPDATE_INTERVAL;
+                false
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let auto_on = shared.lock().unwrap_or_else(|p| p.into_inner()).auto_update;
+        if !cfg!(target_arch = "x86_64") || !manual && !auto_on {
+            continue;
+        }
+        status("Checking…".into());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            update_run(&weak, &status, manual || !quiet)
+        }))
+        .unwrap_or_else(|_| UpdateOutcome::Failed("internal error".into()));
+        quiet = false;
+        match outcome {
+            UpdateOutcome::Done(state) => {
+                status(state.clone());
+                resting = Some(state);
+            }
+            UpdateOutcome::Failed(e) => {
+                let line = format!("Update check failed: {e}");
+                let _ = weak.upgrade_in_event_loop(move |ui| log_event(&ui, &line));
+                if manual {
+                    status(format!("Check failed: {e}"));
+                } else {
+                    let resting = resting.clone();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_update_status(
+                            match resting {
+                                Some(state) => format!("Version {VERSION} · {state}"),
+                                None => format!("Version {VERSION}"),
+                            }
+                            .into(),
+                        );
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Start the installer for an MSI update. The caller quits on `Ok`.
+#[cfg(windows)]
+fn run_msi(msi: &std::path::Path, exe: &std::path::Path) -> Result<(), String> {
+    update::launch_msi(msi, exe)
+}
+
+#[cfg(not(windows))]
+fn run_msi(_msi: &std::path::Path, _exe: &std::path::Path) -> Result<(), String> {
+    Err("MSI updates are for Windows only".into())
+}
+
+/// Install now: swap the exe or run the MSI, then quit. UI thread only.
+fn install_update(ui: &AppWindow) {
+    let version = ui.get_update_version();
+    ui.set_update_version(SharedString::new()); // no second click while this runs
+    let ready = READY.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let Some((kind, new)) = ready else { return };
+    let result = std::env::current_exe()
+        .map_err(|e| e.to_string())
+        .and_then(|exe| match kind {
+            update::Kind::Replace => update::restart_into(&exe, &new),
+            update::Kind::Msi => run_msi(&new, &exe),
+            update::Kind::NoticeOnly => Err("this build can't install updates".into()),
+        });
+    match result {
+        Ok(()) => {
+            let _ = slint::quit_event_loop();
+        }
+        Err(e) => {
+            ui.set_message(
+                format!("Couldn't update: {e}. Download it from the releases page.").into(),
+            );
+            ui.set_update_notice_only(true);
+            ui.set_update_version(version);
         }
     }
 }
@@ -671,8 +864,8 @@ fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error:
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let updated = args.iter().any(|a| a == "--updated");
-    // Consumed by the update thread as its initial `quiet` value.
-    let _later = args.iter().any(|a| a == "--update-later");
+    // The update thread's initial `quiet`: the install failed, don't ask again right away.
+    let later = args.iter().any(|a| a == "--update-later");
     let mut claimed = instance::claim();
     if updated {
         // The old copy is still quitting and holds the name: retry for up to 10 s.
@@ -702,6 +895,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_pinned(cfg.pinned);
     ui.set_theme(cfg.theme.as_str().into());
     ui.invoke_apply_theme();
+    ui.set_auto_update(cfg.auto_update);
+    ui.set_update_status(format!("Version {VERSION}").into());
     let shared: Shared = Arc::new(Mutex::new(cfg));
 
     let s = shared.clone();
@@ -1016,6 +1211,27 @@ fn main() -> Result<(), slint::PlatformError> {
         wake_dns();
     });
 
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_auto_update(move |on| update(&w.unwrap(), &s, |c| c.auto_update = on));
+
+    let w = ui.as_weak();
+    ui.on_check_update(move || {
+        if !cfg!(target_arch = "x86_64") {
+            w.unwrap().set_update_status(
+                format!("Version {VERSION} · Updates are published for x86-64 only").into(),
+            );
+        } else if let Some(tx) = UPDATE_WAKE.get() {
+            let _ = tx.send(true);
+        }
+    });
+
+    let w = ui.as_weak();
+    ui.on_later_update(move || w.unwrap().set_update_version(SharedString::new()));
+    ui.on_open_releases(update::open_releases_page);
+    let w = ui.as_weak();
+    ui.on_install_update(move || install_update(&w.unwrap()));
+
     wire_window_controls(&ui);
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1023,6 +1239,12 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     let s = shared.clone();
     std::thread::spawn(move || leak_watch(weak, s, rx));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = UPDATE_WAKE.set(tx);
+    let weak = ui.as_weak();
+    let s = shared.clone();
+    std::thread::spawn(move || update_watch(weak, s, rx, later));
 
     let weak = ui.as_weak();
     std::thread::spawn(move || watch(weak, shared));

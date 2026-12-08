@@ -194,6 +194,10 @@ export component AppWindow inherits Window {
     in-out property <bool> ipv6-check: false;
     in property <[string]> trusted-dns; // "Cloudflare, Inc. · AS13335"
     in property <string> pending-dns;
+    in-out property <bool> auto-update: true;
+    in property <string> update-status; // "Version 0.2.0 · Up to date"
+    in property <string> update-version; // "0.3.0"; empty = no banner
+    in property <bool> update-notice-only; // self-built: link to the releases page instead
     in-out property <string> ip-draft <=> ip-input.text;
     in-out property <string> program-draft <=> program-input.text;
 
@@ -220,6 +224,11 @@ export component AppWindow inherits Window {
     callback confirm-trust();
     callback cancel-trust();
     callback remove-dns(int);
+    callback set-auto-update(bool);
+    callback check-update();
+    callback install-update();
+    callback later-update();
+    callback open-releases();
 
     // Rust calls this after setting `theme` from the saved settings.
     public function apply-theme() {
@@ -476,6 +485,21 @@ export component AppWindow inherits Window {
                 Button { text: "Add"; primary: true; clicked => { confirm-add(); } }
                 Button { text: "Cancel"; clicked => { cancel-add(); } }
             }
+            if update-version != "": HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: update-notice-only
+                        ? "Version " + update-version + " is available."
+                        : "Version " + update-version + " is ready. VPN Kill Switch will close for a few seconds while it updates, so your programs aren't protected during that time.";
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+                if !update-notice-only: Button { text: "Install now"; primary: true; clicked => { install-update(); } }
+                if !update-notice-only: Button { text: "Later"; clicked => { later-update(); } }
+                if update-notice-only: Button { text: "Open releases page"; primary: true; clicked => { open-releases(); } }
+                if update-notice-only: Button { text: "Dismiss"; clicked => { later-update(); } }
+            }
             if message != "": Text {
                 text: message;
                 wrap: word-wrap;
@@ -554,6 +578,39 @@ export component AppWindow inherits Window {
                             text: "Dark";
                             selected: theme == "dark";
                             clicked => { theme = "dark"; apply-theme(); set-theme(theme); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    SectionLabel { text: "Updates"; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "Check for updates automatically";
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Switch {
+                            checked <=> root.auto-update;
+                            accessible-label: "Check for updates automatically";
+                            toggled => { set-auto-update(self.checked); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        TextButton {
+                            text: "Check for updates";
+                            clicked => { check-update(); }
+                        }
+                        Text {
+                            text: update-status;
+                            font-size: 12px;
+                            color: Ink.secondary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
                         }
                     }
                 }

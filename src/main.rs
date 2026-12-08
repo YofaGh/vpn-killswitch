@@ -2,6 +2,7 @@
 
 mod config;
 mod decide;
+mod dnsleak;
 mod eventlog;
 mod instance;
 mod kill;
@@ -18,6 +19,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use config::{Config, Program};
 use decide::{Decider, Verdict};
+use dnsleak::DnsVerdict;
 
 slint::include_modules!();
 
@@ -27,6 +29,20 @@ type Shared = Arc<Mutex<Config>>;
 static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const DNS_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Latest DNS test verdict, written by the DNS thread, read by the watcher.
+static DNS_VERDICT: Mutex<DnsVerdict> = Mutex::new(DnsVerdict::Idle);
+/// Whether the last IP check was green; "Trust current DNS" needs it.
+static IP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Wakes the DNS thread early after a DNS setting changes.
+static DNS_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+fn wake_dns() {
+    if let Some(tx) = DNS_WAKE.get() {
+        let _ = tx.send(());
+    }
+}
 
 fn to_model(items: &[String]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
@@ -37,6 +53,11 @@ fn to_model(items: &[String]) -> ModelRc<SharedString> {
 thread_local! {
     /// Latest "N running" per (lowercase name, children), from the watcher. UI thread only.
     static COUNTS: std::cell::RefCell<HashMap<(String, bool), usize>> = std::cell::RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    /// Providers found by "Trust current DNS", waiting for Add / Cancel. UI thread only.
+    static PENDING_DNS: std::cell::RefCell<Vec<config::Provider>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -75,6 +96,13 @@ fn program_rows(programs: &[Program]) -> Vec<ProgramRow> {
 fn refresh(ui: &AppWindow, cfg: &Config) {
     ui.set_whitelist(to_model(&cfg.whitelist));
     ui.set_protection(cfg.protection);
+    ui.set_dns_check(cfg.dns_check);
+    ui.set_trusted_dns(to_model(
+        &cfg.trusted_dns
+            .iter()
+            .map(|p| format!("{} · AS{}", p.name, p.asn))
+            .collect::<Vec<_>>(),
+    ));
     refresh_programs(ui, &cfg.programs);
 }
 
@@ -159,6 +187,64 @@ fn current_ip() -> Result<IpAddr, String> {
     lookup::public_ip(proxy::system_proxy().as_deref())
 }
 
+/// One DNS test. Debug builds: `VKS_DEMO_DNS` fakes a Cloudflare-only result for screenshots.
+fn dns_test(
+    cache: &mut HashMap<IpAddr, config::Provider>,
+) -> Result<Vec<(IpAddr, config::Provider)>, String> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("VKS_DEMO_DNS").is_some() {
+        let cf = config::Provider {
+            asn: 13335,
+            name: "Cloudflare, Inc.".into(),
+        };
+        return Ok(vec![("203.0.113.53".parse().unwrap(), cf)]);
+    }
+    let proxy = proxy::system_proxy();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dnsleak::run_test(proxy.as_deref(), cache)
+    }))
+    .unwrap_or_else(|_| Err("internal error".into()))
+}
+
+/// Log line for a new DNS verdict, `None` for Idle.
+fn dns_log_line(v: &DnsVerdict) -> Option<String> {
+    match v {
+        DnsVerdict::Warn(why) => Some(format!("DNS check failed: {why}")),
+        other => dnsleak::status_suffix(other),
+    }
+}
+
+/// Background loop for the DNS test: every 30 s, or right away when woken.
+fn dns_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Receiver<()>) {
+    let mut cache = HashMap::new();
+    let mut prev = DnsVerdict::Idle;
+    loop {
+        let (active, trusted) = {
+            let c = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                c.dns_check && !c.whitelist.is_empty(),
+                c.trusted_dns.clone(),
+            )
+        };
+        let verdict = if active && !trusted.is_empty() {
+            dnsleak::judge(true, &trusted, dns_test(&mut cache), &prev)
+        } else {
+            DnsVerdict::Idle
+        };
+        let changed = std::mem::discriminant(&verdict) != std::mem::discriminant(&prev)
+            || matches!(verdict, DnsVerdict::Leak { .. }) && verdict != prev;
+        if let Some(line) = dns_log_line(&verdict).filter(|_| changed) {
+            let _ = weak.upgrade_in_event_loop(move |ui| log_event(&ui, &line));
+        }
+        *DNS_VERDICT.lock().unwrap_or_else(|p| p.into_inner()) = verdict.clone();
+        prev = verdict;
+        // Drain extra wakes so several quick changes cause one test.
+        if wake.recv_timeout(DNS_INTERVAL).is_ok() {
+            while wake.try_recv().is_ok() {}
+        }
+    }
+}
+
 fn now_hms() -> String {
     let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
@@ -197,6 +283,28 @@ fn guarded(check: impl FnOnce() -> (&'static str, String)) -> (&'static str, Str
 /// The one gate in front of every kill.
 fn should_kill(verdict: &Verdict, protection: bool) -> bool {
     protection && matches!(verdict, Verdict::Kill(_))
+}
+
+/// The kill gate with the DNS check included.
+fn should_kill_any(ip: &Verdict, dns: &DnsVerdict, protection: bool) -> bool {
+    should_kill(ip, protection) || protection && matches!(dns, DnsVerdict::Leak { .. })
+}
+
+/// The IP status plus the DNS part. A leak turns it red, a failed DNS test amber.
+fn combine_status(
+    ip: (&'static str, String),
+    dns: &DnsVerdict,
+    protection: bool,
+) -> (&'static str, String) {
+    let Some(suffix) = dnsleak::status_suffix(dns) else {
+        return ip;
+    };
+    let kind = match dns {
+        DnsVerdict::Leak { .. } if protection => "off",
+        DnsVerdict::Warn(_) if protection && ip.0 == "ok" => "warn",
+        _ => ip.0,
+    };
+    (kind, format!("{}  ·  {suffix}", ip.1))
 }
 
 /// Status for one check. With protection off nothing is killed and the status stays grey.
@@ -245,8 +353,16 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
                 (c.programs.clone(), c.protection)
             };
+            IP_OK.store(
+                matches!(verdict, Verdict::Ok(_)),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let dns = DNS_VERDICT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
             let mut procs = kill::snapshot(&mut sys);
-            if should_kill(&verdict, protection) {
+            if should_kill_any(&verdict, &dns, protection) {
                 let report = kill::kill_matching(&sys, &procs, &programs);
                 if let Some(note) = kill_note(&report, &now_hms()) {
                     last_kill = Some(note);
@@ -276,7 +392,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                     .clone();
                 refresh_programs(&ui, &programs);
             });
-            verdict_status(&verdict, protection)
+            combine_status(verdict_status(&verdict, protection), &dns, protection)
         });
         let mut events = Vec::new();
         if eventlog::status_changed(
@@ -655,7 +771,135 @@ fn main() -> Result<(), slint::PlatformError> {
         blend_titlebar_soon(&ui); // the bar must follow the new background
     });
 
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_dns_check(move |on| {
+        let ui = w.unwrap();
+        let mut none_trusted = false;
+        update(&ui, &s, |c| {
+            c.dns_check = on;
+            none_trusted = c.trusted_dns.is_empty();
+        });
+        log_event(
+            &ui,
+            if on {
+                "DNS leak check turned on"
+            } else {
+                "DNS leak check turned off"
+            },
+        );
+        if on && none_trusted {
+            ui.set_message("With your VPN on, click Trust current DNS to start checking.".into());
+        }
+        wake_dns();
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_trust_dns(move || {
+        let ui = w.unwrap();
+        if !IP_OK.load(std::sync::atomic::Ordering::Relaxed) {
+            ui.set_message(
+                "Turn your VPN on first: the IP check must be green to trust its DNS.".into(),
+            );
+            return;
+        }
+        ui.set_message("Testing your DNS…".into());
+        let weak = ui.as_weak();
+        let s = s.clone();
+        std::thread::spawn(move || {
+            let result = dns_test(&mut HashMap::new());
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_message(SharedString::new());
+                match result {
+                    Err(e) => ui.set_message(format!("DNS test failed: {e}").into()),
+                    Ok(seen) => {
+                        let trusted: Vec<u32> = s
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .trusted_dns
+                            .iter()
+                            .map(|p| p.asn)
+                            .collect();
+                        let mut new: Vec<config::Provider> = Vec::new();
+                        for (_, p) in seen {
+                            if !trusted.contains(&p.asn) && !new.iter().any(|n| n.asn == p.asn) {
+                                new.push(p);
+                            }
+                        }
+                        if new.is_empty() {
+                            ui.set_message(
+                                "Your current DNS providers are already trusted.".into(),
+                            );
+                        } else {
+                            ui.set_pending_dns(
+                                new.iter()
+                                    .map(|p| format!("{} (AS{})", p.name, p.asn))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                                    .into(),
+                            );
+                            PENDING_DNS.with(|p| *p.borrow_mut() = new);
+                        }
+                    }
+                }
+            });
+        });
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_confirm_trust(move || {
+        let ui = w.unwrap();
+        let new = PENDING_DNS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let mut added = Vec::new();
+        update(&ui, &s, |c| {
+            for p in new {
+                if !c.trusted_dns.iter().any(|t| t.asn == p.asn) {
+                    added.push(format!("{} (AS{})", p.name, p.asn));
+                    c.trusted_dns.push(p);
+                }
+            }
+        });
+        for a in added {
+            log_event(&ui, &format!("Trusted DNS provider {a}"));
+        }
+        ui.set_pending_dns(SharedString::new());
+        wake_dns();
+    });
+
+    let w = ui.as_weak();
+    ui.on_cancel_trust(move || {
+        PENDING_DNS.with(|p| p.borrow_mut().clear());
+        w.unwrap().set_pending_dns(SharedString::new());
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_remove_dns(move |i| {
+        let ui = w.unwrap();
+        let mut removed = None;
+        update(&ui, &s, |c| {
+            if (i as usize) < c.trusted_dns.len() {
+                removed = Some(c.trusted_dns.remove(i as usize));
+            }
+        });
+        if let Some(p) = removed {
+            log_event(
+                &ui,
+                &format!("Stopped trusting DNS provider {} (AS{})", p.name, p.asn),
+            );
+        }
+        wake_dns();
+    });
+
     wire_window_controls(&ui);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = DNS_WAKE.set(tx);
+    let weak = ui.as_weak();
+    let s = shared.clone();
+    std::thread::spawn(move || dns_watch(weak, s, rx));
 
     let weak = ui.as_weak();
     std::thread::spawn(move || watch(weak, shared));
@@ -723,6 +967,46 @@ mod tests {
             verdict_status(&ok, true),
             ("ok", "VPN OK (1.2.3.4)".to_string())
         );
+    }
+
+    #[test]
+    fn dns_leak_kills_only_when_protected() {
+        let leak = DnsVerdict::Leak {
+            name: "Home ISP".into(),
+            ip: "10.9.8.7".parse().unwrap(),
+        };
+        let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
+        assert!(should_kill_any(&ok, &leak, true));
+        assert!(!should_kill_any(&ok, &leak, false));
+        assert!(!should_kill_any(&ok, &DnsVerdict::Warn("x".into()), true));
+        assert!(should_kill_any(
+            &Verdict::Kill("x".into()),
+            &DnsVerdict::Ok,
+            true
+        ));
+    }
+
+    #[test]
+    fn combine_status_formats() {
+        let ok = || ("ok", "VPN OK (1.2.3.4)".to_string());
+        assert_eq!(
+            combine_status(ok(), &DnsVerdict::Ok, true),
+            ("ok", "VPN OK (1.2.3.4)  ·  DNS OK".to_string())
+        );
+        assert_eq!(combine_status(ok(), &DnsVerdict::Idle, true), ok());
+        let leak = DnsVerdict::Leak {
+            name: "Home ISP".into(),
+            ip: "10.9.8.7".parse().unwrap(),
+        };
+        assert_eq!(
+            combine_status(ok(), &leak, true),
+            (
+                "off",
+                "VPN OK (1.2.3.4)  ·  DNS leak: Home ISP (10.9.8.7)".to_string()
+            )
+        );
+        let paused = ("idle", "Paused · VPN OK (1.2.3.4)".to_string());
+        assert_eq!(combine_status(paused, &leak, false).0, "idle");
     }
 
     #[test]

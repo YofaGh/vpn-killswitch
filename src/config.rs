@@ -13,6 +13,16 @@ pub struct Config {
     pub pinned: bool,
     /// "system", "light" or "dark".
     pub theme: String,
+    /// Also kill when DNS lookups go to a provider not in `trusted_dns`.
+    pub dns_check: bool,
+    pub trusted_dns: Vec<Provider>,
+}
+
+/// A DNS provider, matched by its network (AS) number; the name is for display.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Provider {
+    pub asn: u32,
+    pub name: String,
 }
 
 // Hand-written: a derived Default would start with protection off (fail open).
@@ -24,6 +34,8 @@ impl Default for Config {
             programs: Vec::new(),
             pinned: false,
             theme: "system".into(),
+            dns_check: false,
+            trusted_dns: Vec::new(),
         }
     }
 }
@@ -150,6 +162,11 @@ mod tests {
             }],
             pinned: true,
             theme: "light".into(),
+            dns_check: true,
+            trusted_dns: vec![Provider {
+                asn: 13335,
+                name: "Cloudflare, Inc.".into(),
+            }],
         };
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path).unwrap(), cfg);
@@ -202,6 +219,16 @@ mod tests {
         assert_eq!((cfg.pinned, cfg.theme.as_str()), (false, "system"));
         assert_eq!(cfg.programs, vec![Program::new("telegram.exe")]);
         assert!(cfg.programs[0].enabled && !cfg.programs[0].children);
+    }
+
+    #[test]
+    fn old_file_loads_without_dns_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"whitelist":["1.2.3.4"],"theme":"dark"}"#).unwrap();
+        let cfg = load(&path).unwrap();
+        assert!(!cfg.dns_check);
+        assert!(cfg.trusted_dns.is_empty());
     }
 
     #[test]

@@ -16,9 +16,8 @@ global Icons {
     out property <string> close: "\u{E8BB}";
     out property <string> pin: "\u{E718}";
     out property <string> pinned: "\u{E840}";
-    out property <string> light: "\u{E706}";
-    out property <string> dark: "\u{E708}";
-    out property <string> auto: "\u{E770}";
+    out property <string> settings: "\u{E713}";
+    out property <string> back: "\u{E72B}";
     out property <string> add: "\u{E710}";
     out property <string> remove: "\u{E711}";
 }
@@ -84,11 +83,12 @@ component IconButton inherits Rectangle {
 // Compact outlined text button, same height as the inputs.
 component TextButton inherits Rectangle {
     in property <string> text;
+    in property <bool> selected;
     callback clicked;
     height: 32px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: Ink.hairline;
+    border-color: selected ? Palette.accent-background : Ink.hairline;
     background: ta.pressed ? Ink.press : ta.has-hover ? Ink.hover : transparent;
     accessible-role: button;
     accessible-label: text;
@@ -100,7 +100,7 @@ component TextButton inherits Rectangle {
             text: root.text;
             font-size: 12px;
             vertical-alignment: center;
-            color: Ink.primary;
+            color: selected ? Palette.accent-background : Ink.primary;
         }
     }
     ta := TouchArea { clicked => { root.clicked(); } }
@@ -156,6 +156,10 @@ export component AppWindow inherits Window {
     in property <string> message;
     in property <[string]> log; // newest first
     in property <string> pending-ip;
+    in-out property <bool> settings-open: false;
+    in-out property <bool> dns-check: false;
+    in property <[string]> trusted-dns; // "Cloudflare, Inc. · AS13335"
+    in property <string> pending-dns;
     in-out property <string> ip-draft <=> ip-input.text;
     in-out property <string> program-draft <=> program-input.text;
 
@@ -176,6 +180,11 @@ export component AppWindow inherits Window {
     callback minimize();
     callback toggle-maximize();
     callback close-window();
+    callback set-dns-check(bool);
+    callback trust-dns();
+    callback confirm-trust();
+    callback cancel-trust();
+    callback remove-dns(int);
 
     // Rust calls this after setting `theme` from the saved settings.
     public function apply-theme() {
@@ -224,13 +233,10 @@ export component AppWindow inherits Window {
                         }
                     }
                     CaptionButton {
-                        glyph: theme == "light" ? Icons.light : theme == "dark" ? Icons.dark : Icons.auto;
-                        label: "Theme: " + (theme == "system" ? "auto" : theme);
-                        clicked => {
-                            theme = theme == "system" ? "light" : theme == "light" ? "dark" : "system";
-                            apply-theme();
-                            set-theme(theme);
-                        }
+                        glyph: Icons.settings;
+                        label: settings-open ? "Close settings" : "Settings";
+                        active: settings-open;
+                        clicked => { settings-open = !settings-open; }
                     }
                     CaptionButton {
                         glyph: Icons.minimize;
@@ -252,6 +258,8 @@ export component AppWindow inherits Window {
             }
         }
 
+        Rectangle {
+        vertical-stretch: 1;
         VerticalLayout {
             padding: 12px;
             padding-top: 4px;
@@ -463,6 +471,139 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
+
+        // Settings page, drawn over the main content so its inputs keep their state.
+        if settings-open: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Palette.background;
+            TouchArea { } // swallow clicks meant for the page underneath
+            VerticalLayout {
+                padding: 12px;
+                padding-top: 4px;
+                spacing: 16px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    IconButton {
+                        glyph: Icons.back;
+                        label: "Back";
+                        clicked => { settings-open = false; }
+                    }
+                    Text {
+                        text: "Settings";
+                        font-size: 14px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    SectionLabel { text: "Theme"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        TextButton {
+                            text: "Auto";
+                            selected: theme == "system";
+                            clicked => { theme = "system"; apply-theme(); set-theme(theme); }
+                        }
+                        TextButton {
+                            text: "Light";
+                            selected: theme == "light";
+                            clicked => { theme = "light"; apply-theme(); set-theme(theme); }
+                        }
+                        TextButton {
+                            text: "Dark";
+                            selected: theme == "dark";
+                            clicked => { theme = "dark"; apply-theme(); set-theme(theme); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    SectionLabel { text: "DNS leak check"; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "Kill the programs when DNS lookups go to a provider you haven't trusted. Tested with ipleak.net every 30 seconds.";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            color: Ink.secondary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Switch {
+                            checked <=> root.dns-check;
+                            accessible-label: "DNS leak check";
+                            toggled => { set-dns-check(self.checked); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    vertical-stretch: 1;
+                    SectionLabel { text: "Trusted DNS providers"; }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 64px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Ink.hairline;
+                        clip: true;
+                        if trusted-dns.length == 0: Empty { text: "No DNS providers trusted yet"; }
+                        ListView {
+                            for provider[i] in trusted-dns: HorizontalLayout {
+                                height: 32px;
+                                padding-left: 12px;
+                                padding-right: 4px;
+                                Text {
+                                    text: provider;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                IconButton {
+                                    glyph: Icons.remove;
+                                    label: "Stop trusting " + provider;
+                                    y: 2px;
+                                    clicked => { remove-dns(i); }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        TextButton {
+                            text: "Trust current DNS";
+                            clicked => { trust-dns(); }
+                        }
+                    }
+                }
+
+                if pending-dns != "": HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Trust " + pending-dns + "?";
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                    Button { text: "Add"; primary: true; clicked => { confirm-trust(); } }
+                    Button { text: "Cancel"; clicked => { cancel-trust(); } }
+                }
+                if message != "": Text {
+                    text: message;
+                    wrap: word-wrap;
+                    color: dark-bg ? #f0857b : #b3261e;
+                }
+            }
+        }
         }
     }
 

@@ -12,7 +12,14 @@ pub enum Instance {
 }
 
 pub fn claim() -> Instance {
-    let name: Vec<u16> = "Local\\vpn-killswitch-show\0".encode_utf16().collect();
+    #[allow(unused_mut)]
+    let mut name = String::from("Local\\vpn-killswitch-show");
+    // Debug builds only: a separate test copy can run next to the user's own.
+    #[cfg(debug_assertions)]
+    if let Ok(tag) = std::env::var("VKS_INSTANCE") {
+        name = format!("{name}-{tag}");
+    }
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
     if h.is_null() {
         // shortcut: if the event can't be created we just run without single-instance.

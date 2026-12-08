@@ -28,9 +28,10 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Patterns.** `telegram.exe` matches exactly; `tele*` starts with, `*gram` ends with, `*telegram*` contains. Case doesn't matter, and `.exe` is optional.
 - **Whole process trees.** Tick *children* to also kill everything a program started.
 - **Safe by design.** Patterns need at least 3 letters, nothing can match core Windows processes (Explorer, svchost, …), and the app never kills itself. Each row shows how many processes it would kill *right now*.
+- **DNS leak check** (Settings, opt-in). Every 30 seconds it runs ipleak.net's DNS test the way Windows resolves names. If a DNS server belongs to a provider you didn't trust, that's a leak and the programs are killed. Trust your VPN's DNS providers with one click while the VPN is on; they're matched by network (AS number), so providers that rotate server IPs don't cause false alarms.
 - **Protection switch** to pause killing while still watching, plus an on/off switch per program.
 - **Log** of kills, VPN drops and reconnects, and your changes.
-- **Pin on top**, **light, dark or auto theme**, and a compact custom title bar.
+- **Pin on top**, a **settings page** with light, dark or auto theme, and a compact custom title bar.
 - **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No installer, no admin rights, no telemetry: the only network calls are the IP checks.
 
 ## Download
@@ -44,7 +45,8 @@ Get `VPNKillSwitch.exe` from the [latest release](https://github.com/YofaGh/vpn-
 1. Turn your VPN on.
 2. Click **My IP** and confirm. Repeat for each server you use.
 3. Add the programs that must never run without the VPN, e.g. `telegram.exe` or `*torrent*`.
-4. Close the window. The app keeps protecting you from the tray; the tray icon is green, red, amber or grey like the status dot. **Quit** from the tray stops protection.
+4. Optional: open **Settings** (gear), turn on **DNS leak check**, and click **Trust current DNS** while the VPN is on.
+5. Close the window. The app keeps protecting you from the tray; the tray icon is green, red, amber or grey like the status dot. **Quit** from the tray stops protection.
 
 You can also type an IP. The app only accepts it when it's the IP you have right now, so a typo can't whitelist the wrong address.
 
@@ -57,6 +59,8 @@ You can also type an IP. The app only accepts it when it's the IP you have right
 | One failed IP check | 🟡 Warning, checks again |
 | Two failed checks in a row | 🔴 Treated as VPN off |
 | Whitelist is empty | ⚪ Idle, never kills (so a fresh install can't kill anything) |
+| DNS server from an untrusted provider | 🔴 DNS leak, programs are killed until a clean test |
+| DNS test fails | 🟡 Warning only, never kills |
 | Protection switched off | ⚪ "Paused": still shows the IP, never kills |
 
 The IP is looked up over IPv4 at `ipv4.ipleak.net`, with `api.ipify.org` as a fallback. When Windows has a system proxy enabled (v2rayN's proxy mode), the check goes through that proxy, the same way your browser does.

@@ -48,15 +48,22 @@ dropping.
   `· DNS check failed`. A leak turns the status red. Log lines on DNS state changes.
 
 ## Settings
-- `config.json` gets `trusted_dns: [{ "asn": 13335, "name": "Cloudflare, Inc." }]`
-  (default empty; old files load fine).
+- `config.json` gets `dns_check: bool` (default false: opt-in) and
+  `trusted_dns: [{ "asn": 13335, "name": "Cloudflare, Inc." }]` (default empty). Old files load.
+- DNS check off, or no trusted providers: the DNS part is Idle and never kills.
 
-## UI
-- Whitelist column gets a second small list, **Trusted DNS**, below the IPs: one row per
-  provider (`Cloudflare, Inc. · AS13335`, × to remove).
-- A **Trust current DNS** button runs a test now and adds every provider it sees, after
-  a confirm row like the IP add (shows the providers it will add). Only allowed while the
-  IP verdict is Ok, so the user can't trust the ISP's DNS by accident.
+## UI (user decision, 2026-12-08)
+- The theme icon in the title bar is replaced by a **Settings** (gear) button. It swaps the
+  main content for a settings page; the gear (or a back arrow) returns.
+- Settings page:
+  - **Theme**: Auto / Light / Dark.
+  - **DNS leak check** switch.
+  - (my call) **Trusted DNS** list, one row per provider (`Cloudflare, Inc. · AS13335`, ×),
+    and a **Trust current DNS** button: runs a test now and shows "Trust Cloudflare, Inc.?"
+    with Add / Cancel, like the IP add. Only allowed while the IP check is green, so the
+    user can't trust the ISP's DNS by accident.
+- Main window: status line gets `· DNS OK` / `· DNS leak: <isp> (<ip>)` /
+  `· DNS check failed` when the check is on.
 
 ## Left to the builder
 - Exact layout heights inside the compact window; module name (`dnsleak.rs` suggested).

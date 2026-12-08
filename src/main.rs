@@ -204,13 +204,16 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
                 (c.programs.clone(), c.protection)
             };
-            let procs = kill::snapshot(&mut sys);
+            let mut procs = kill::snapshot(&mut sys);
             if protection && matches!(verdict, Verdict::Kill(_)) {
                 let report = kill::kill_matching(&sys, &procs, &programs);
                 if let Some(note) = kill_note(&report, &now_hms()) {
                     last_kill = Some(note);
                 }
                 killed_now = kill_summary(&report);
+                if !report.killed.is_empty() {
+                    procs = kill::snapshot(&mut sys); // so the counts don't show what just died
+                }
             }
             let me = std::process::id();
             let counts: HashMap<(String, bool), usize> = programs

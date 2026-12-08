@@ -2,6 +2,7 @@
 
 mod config;
 mod decide;
+mod instance;
 mod kill;
 mod lookup;
 mod proxy;
@@ -126,7 +127,52 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     }
 }
 
+/// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
+fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show = MenuItem::new("Show", true, None);
+    let quit = MenuItem::new("Quit (stops protection)", true, None);
+    let menu = Menu::new();
+    menu.append(&show)?;
+    menu.append(&quit)?;
+    let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
+
+    let weak = ui.as_weak();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+        if e.id == show_id {
+            let _ = weak.upgrade_in_event_loop(|ui| {
+                let _ = ui.show();
+            });
+        } else if e.id == quit_id {
+            let _ = slint::invoke_from_event_loop(|| {
+                let _ = slint::quit_event_loop();
+            });
+        }
+    })));
+    let weak = ui.as_weak();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            let _ = weak.upgrade_in_event_loop(|ui| {
+                let _ = ui.show();
+            });
+        }
+    }));
+
+    // Plain green square; no icon asset to ship.
+    let rgba = [0x2e, 0x9d, 0x4d, 0xff].repeat(16 * 16);
+    Ok(TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("VPN Kill Switch: protecting")
+        .with_icon(Icon::from_rgba(rgba, 16, 16)?)
+        .build()?)
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    let instance::Instance::First(show_signal) = instance::claim() else {
+        return Ok(()); // the running copy shows its window
+    };
     let ui = AppWindow::new()?;
     let shared: Shared = Arc::new(Mutex::new(config::load(&config::config_path())));
     refresh(&ui, &shared.lock().unwrap());
@@ -206,7 +252,22 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     std::thread::spawn(move || watch(weak, shared));
 
-    ui.run()
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        instance::wait_for_show(show_signal, || {
+            weak.upgrade_in_event_loop(|ui| {
+                let _ = ui.show();
+            })
+            .is_ok()
+        })
+    });
+
+    // Without a tray the window is the only way back in, so keep going but say so.
+    let _tray = build_tray(&ui).map_err(|e| ui.set_message(format!("Tray icon failed: {e}").into())).ok();
+
+    // Closing the window only hides it; the loop (and protection) runs until tray Quit.
+    ui.show()?;
+    slint::run_event_loop_until_quit()
 }
 
 #[cfg(test)]

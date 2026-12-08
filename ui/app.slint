@@ -235,6 +235,7 @@ export component AppWindow inherits Window {
     callback install-update();
     callback later-update();
     callback open-releases();
+    callback kill-all-exit();
 
     // Rust calls this after setting `theme` from the saved settings.
     public function apply-theme() {
@@ -705,6 +706,14 @@ export component AppWindow inherits Window {
                     text: message;
                     wrap: word-wrap;
                     color: dark-bg ? #f0857b : #b3261e;
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Kill all and exit";
+                        clicked => { kill-all-exit(); }
+                    }
                 }
             }
         }

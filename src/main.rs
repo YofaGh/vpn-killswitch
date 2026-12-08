@@ -858,16 +858,39 @@ fn wire_window_controls(ui: &AppWindow) {
 }
 
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
-fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
+/// Kill every enabled program, protection on or off, then quit.
+fn kill_all_and_exit(shared: &Shared) {
+    let programs = shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .programs
+        .clone();
+    // Fails only where the watcher also can't read processes (it says so at start-up).
+    if let Ok(mut sys) = sysinfo::System::new() {
+        let procs = kill::snapshot(&mut sys);
+        kill::kill_matching(&sys, &procs, &programs);
+    }
+    let _ = slint::invoke_from_event_loop(|| {
+        let _ = slint::quit_event_loop();
+    });
+}
+
+fn build_tray(
+    ui: &AppWindow,
+    shared: Shared,
+) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let show = MenuItem::new("Show", true, None);
+    let kill_exit = MenuItem::new("Kill all and exit", true, None);
     let quit = MenuItem::new("Quit (stops protection)", true, None);
     let menu = Menu::new();
     menu.append(&show)?;
+    menu.append(&kill_exit)?;
     menu.append(&quit)?;
     let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
+    let kill_exit_id = kill_exit.id().clone();
 
     let weak = ui.as_weak();
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
@@ -875,6 +898,8 @@ fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error:
             let _ = weak.upgrade_in_event_loop(|ui| {
                 show_window(&ui);
             });
+        } else if e.id == kill_exit_id {
+            kill_all_and_exit(&shared);
         } else if e.id == quit_id {
             let _ = slint::invoke_from_event_loop(|| {
                 let _ = slint::quit_event_loop();
@@ -1309,7 +1334,8 @@ fn main() -> Result<(), slint::PlatformError> {
     std::thread::spawn(move || update_watch(weak, s, rx, later));
 
     let weak = ui.as_weak();
-    std::thread::spawn(move || watch(weak, shared));
+    let s = shared.clone();
+    std::thread::spawn(move || watch(weak, s));
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -1321,8 +1347,11 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     });
 
+    let s = shared.clone();
+    ui.on_kill_all_exit(move || kill_all_and_exit(&s));
+
     // Without a tray the window is the only way back in, so keep going but say so.
-    match build_tray(&ui) {
+    match build_tray(&ui, shared.clone()) {
         Ok(tray) => {
             TRAY.with(|t| *t.borrow_mut() = Some(tray));
             #[cfg(target_os = "linux")]

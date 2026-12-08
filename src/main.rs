@@ -10,6 +10,8 @@ mod kill;
 mod lookup;
 mod proxy;
 mod titlebar;
+#[allow(dead_code)]
+mod update;
 
 use std::collections::HashMap;
 use std::net::IpAddr;

@@ -54,7 +54,12 @@ fn program_rows(programs: &[Program]) -> Vec<ProgramRow> {
 fn refresh(ui: &AppWindow, cfg: &Config) {
     ui.set_whitelist(to_model(&cfg.whitelist));
     ui.set_protection(cfg.protection);
-    let rows = program_rows(&cfg.programs);
+    refresh_programs(ui, &cfg.programs);
+}
+
+/// Redraw the program rows only. The watcher calls this every check.
+fn refresh_programs(ui: &AppWindow, programs: &[Program]) {
+    let rows = program_rows(programs);
     let current = ui.get_programs();
     let same_list = current.row_count() == rows.len()
         && current.iter().zip(&rows).all(|(old, new)| old.name == new.name);
@@ -187,8 +192,8 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
             let shared = shared.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 COUNTS.with(|c| *c.borrow_mut() = counts);
-                let cfg = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                refresh(&ui, &cfg);
+                let programs = shared.lock().unwrap_or_else(|p| p.into_inner()).programs.clone();
+                refresh_programs(&ui, &programs);
             });
             verdict_status(&verdict, protection)
         });

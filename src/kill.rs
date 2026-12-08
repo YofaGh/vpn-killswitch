@@ -105,7 +105,9 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
             let parent = found[i];
             for &kid in kids.get(&parent.pid).into_iter().flatten() {
                 // Windows reuses PIDs: a "child" older than its parent belongs to a dead process.
-                if kid.start >= parent.start && !found.iter().any(|f| f.pid == kid.pid) {
+                // Start 0 means unknown (process couldn't be opened), so the edge can't be trusted.
+                let known = kid.start > 0 && parent.start > 0;
+                if known && kid.start >= parent.start && !found.iter().any(|f| f.pid == kid.pid) {
                     found.push(kid);
                 }
             }
@@ -226,6 +228,14 @@ mod tests {
     fn reused_parent_pid_is_not_a_child() {
         // 30 started before app.exe, so its parent 10 was an older, dead process.
         let procs = [p(10, 1, 100, "app.exe"), p(30, 10, 50, "unrelated.exe")];
+        assert_eq!(targets(&procs, &prog("app.exe", true), 0), vec![10]);
+    }
+    #[test]
+    fn unknown_start_time_is_not_a_child() {
+        // Start 0 = couldn't open the process (e.g. elevated): the age check can't be trusted.
+        let procs = [p(10, 1, 0, "app.exe"), p(30, 10, 50, "unrelated.exe"), p(40, 10, 0, "also.exe")];
+        assert_eq!(targets(&procs, &prog("app.exe", true), 0), vec![10]);
+        let procs = [p(10, 1, 100, "app.exe"), p(40, 10, 0, "unknown.exe")];
         assert_eq!(targets(&procs, &prog("app.exe", true), 0), vec![10]);
     }
     #[test]

@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, ListView, Palette, Switch } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Switch } from "std-widgets.slint";
 
 export struct ProgramRow {
     name: string,
@@ -25,6 +25,7 @@ global Icons {
     out property <string> back: "\u{E72B}";
     out property <string> add: "\u{E710}";
     out property <string> remove: "\u{E711}";
+    out property <string> minus: "\u{E738}";
     out property <string> copy: "\u{E8C8}";
 }
 
@@ -67,6 +68,7 @@ component IconButton inherits Rectangle {
     in property <string> label;
     in property <length> size: 28px;
     in property <bool> outlined;
+    in property <bool> enabled: true;
     callback clicked;
     width: size;
     height: size;
@@ -81,9 +83,12 @@ component IconButton inherits Rectangle {
         text: glyph;
         font-family: Icons.font;
         font-size: 12px;
-        color: ta.has-hover ? Ink.primary : Ink.secondary;
+        color: !enabled ? Palette.foreground.with-alpha(0.25) : ta.has-hover ? Ink.primary : Ink.secondary;
     }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
 }
 
 // Compact outlined text button, same height as the inputs.
@@ -127,6 +132,58 @@ component SectionLabel inherits Text {
     font-size: 12px;
     font-weight: 500;
     color: Ink.secondary;
+}
+
+// A Timing setting: label on the left, − value + on the right. No mouse-wheel handling, so scrolling the page never changes it.
+component TimingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <int> step: 1;
+    in property <string> unit;
+    in-out property <int> value;
+    callback edited(int);
+    spacing: 12px;
+    function change(delta: int) {
+        let v = max(minimum, min(maximum, value + delta));
+        if v != value {
+            value = v;
+            edited(v);
+        }
+    }
+    Text {
+        text: title;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        IconButton {
+            glyph: Icons.minus;
+            label: "Decrease " + title;
+            enabled: value > minimum;
+            outlined: true;
+            size: 32px;
+            clicked => { change(-step); }
+        }
+        Text {
+            text: unit == "" ? value : value + " " + unit;
+            width: 56px;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: text;
+            accessible-label: title;
+        }
+        IconButton {
+            glyph: Icons.add;
+            label: "Increase " + title;
+            enabled: value < maximum;
+            outlined: true;
+            size: 32px;
+            clicked => { change(step); }
+        }
+    }
 }
 
 component Empty inherits Text {
@@ -192,6 +249,8 @@ export component AppWindow inherits Window {
     always-on-top: pinned;
     in property <string> status-text: "Starting…";
     in property <string> status-kind: "idle"; // ok | off | idle | warn
+    in property <image> status-flag;
+    in property <bool> has-flag;
     in property <string> message;
     in property <[string]> log; // newest first
     in property <string> pending-ip;
@@ -237,6 +296,13 @@ export component AppWindow inherits Window {
     callback later-update();
     callback open-releases();
     callback kill-all-exit();
+    callback set-timing(string, int);
+    callback reset-timing();
+    in-out property <int> check-secs: 3;
+    in-out property <int> lookup-timeout-secs: 3;
+    in-out property <int> fail-limit: 2;
+    in-out property <int> leak-secs: 30;
+    in-out property <int> leak-timeout-secs: 5;
     callback open-github();
     callback copy-log();
 
@@ -353,6 +419,14 @@ export component AppWindow inherits Window {
                             height: 10px;
                             border-radius: 5px;
                             background: status-color;
+                        }
+                    }
+                    if has-flag: VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: status-flag;
+                            width: 16px;
+                            height: 12px;
                         }
                     }
                     Text {
@@ -580,172 +654,227 @@ export component AppWindow inherits Window {
             height: 100%;
             background: Palette.background;
             TouchArea { } // swallow clicks meant for the page underneath
-            VerticalLayout {
-                padding: 12px;
-                padding-top: 4px;
-                spacing: 16px;
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    IconButton {
-                        glyph: Icons.back;
-                        label: "Back";
-                        clicked => { settings-open = false; }
-                    }
-                    Text {
-                        text: "Settings";
-                        font-size: 14px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                    }
-                }
-
+            // Scrolls when the window is shorter than the page.
+            ScrollView {
                 VerticalLayout {
-                    spacing: 8px;
-                    SectionLabel { text: "Theme"; }
+                    padding: 12px;
+                    padding-top: 4px;
+                    spacing: 16px;
+
                     HorizontalLayout {
                         spacing: 8px;
-                        alignment: start;
-                        TextButton {
-                            text: "Auto";
-                            selected: theme == "system";
-                            clicked => { theme = "system"; apply-theme(); set-theme(theme); }
-                        }
-                        TextButton {
-                            text: "Light";
-                            selected: theme == "light";
-                            clicked => { theme = "light"; apply-theme(); set-theme(theme); }
-                        }
-                        TextButton {
-                            text: "Dark";
-                            selected: theme == "dark";
-                            clicked => { theme = "dark"; apply-theme(); set-theme(theme); }
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 8px;
-                    SectionLabel { text: "Updates"; }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text {
-                            text: "Check for updates automatically";
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        Switch {
-                            checked <=> root.auto-update;
-                            accessible-label: "Check for updates automatically";
-                            toggled => { set-auto-update(self.checked); }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        TextButton {
-                            text: "Check for updates";
-                            clicked => { check-update(); }
-                        }
-                        TextButton {
-                            text: "GitHub";
-                            accessible-label: "Open the GitHub page";
-                            clicked => { open-github(); }
+                        IconButton {
+                            glyph: Icons.back;
+                            label: "Back";
+                            clicked => { settings-open = false; }
                         }
                         Text {
-                            text: update-status;
-                            font-size: 12px;
-                            color: Ink.secondary;
+                            text: "Settings";
+                            font-size: 14px;
+                            font-weight: 500;
                             vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
                         }
                     }
-                }
 
-                VerticalLayout {
-                    spacing: 8px;
-                    SectionLabel { text: "Leak checks · ipleak.net, every 30 seconds"; }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        LeakSwitch {
-                            title: "DNS leak";
-                            detail: "DNS lookups go to a provider you haven't trusted";
-                            checked <=> root.dns-check;
-                            toggled(on) => { set-dns-check(on); }
-                        }
-                        LeakSwitch {
-                            title: "IPv6 leak";
-                            detail: "IPv6 reaches the internet outside the VPN";
-                            checked <=> root.ipv6-check;
-                            toggled(on) => { set-ipv6-check(on); }
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 8px;
-                    vertical-stretch: 1;
-                    SectionLabel { text: "Trusted DNS providers"; }
-                    Rectangle {
-                        vertical-stretch: 1;
-                        min-height: 64px;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Ink.hairline;
-                        clip: true;
-                        if trusted-dns.length == 0: Empty { text: "No DNS providers trusted yet"; }
-                        ListView {
-                            for provider[i] in trusted-dns: HorizontalLayout {
-                                height: 32px;
-                                padding-left: 12px;
-                                padding-right: 4px;
-                                Text {
-                                    text: provider;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
-                                IconButton {
-                                    glyph: Icons.remove;
-                                    label: "Stop trusting " + provider;
-                                    y: 2px;
-                                    clicked => { remove-dns(i); }
-                                }
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "Theme"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            TextButton {
+                                text: "Auto";
+                                selected: theme == "system";
+                                clicked => { theme = "system"; apply-theme(); set-theme(theme); }
+                            }
+                            TextButton {
+                                text: "Light";
+                                selected: theme == "light";
+                                clicked => { theme = "light"; apply-theme(); set-theme(theme); }
+                            }
+                            TextButton {
+                                text: "Dark";
+                                selected: theme == "dark";
+                                clicked => { theme = "dark"; apply-theme(); set-theme(theme); }
                             }
                         }
                     }
-                    HorizontalLayout {
-                        alignment: start;
-                        TextButton {
-                            text: "Trust current DNS";
-                            clicked => { trust-dns(); }
+
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "Updates"; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: "Check for updates automatically";
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Switch {
+                                checked <=> root.auto-update;
+                                accessible-label: "Check for updates automatically";
+                                toggled => { set-auto-update(self.checked); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            TextButton {
+                                text: "Check for updates";
+                                clicked => { check-update(); }
+                            }
+                            TextButton {
+                                text: "GitHub";
+                                accessible-label: "Open the GitHub page";
+                                clicked => { open-github(); }
+                            }
+                            Text {
+                                text: update-status;
+                                font-size: 12px;
+                                color: Ink.secondary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
-                }
 
-                if pending-dns != "": HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Trust " + pending-dns + "?";
-                        vertical-alignment: center;
-                        wrap: word-wrap;
-                        horizontal-stretch: 1;
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "Leak checks · ipleak.net"; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            LeakSwitch {
+                                title: "DNS leak";
+                                detail: "DNS lookups go to a provider you haven't trusted";
+                                checked <=> root.dns-check;
+                                toggled(on) => { set-dns-check(on); }
+                            }
+                            LeakSwitch {
+                                title: "IPv6 leak";
+                                detail: "IPv6 reaches the internet outside the VPN";
+                                checked <=> root.ipv6-check;
+                                toggled(on) => { set-ipv6-check(on); }
+                            }
+                        }
                     }
-                    Button { text: "Add"; primary: true; clicked => { confirm-trust(); } }
-                    Button { text: "Cancel"; clicked => { cancel-trust(); } }
-                }
-                if message != "": Text {
-                    text: message;
-                    wrap: word-wrap;
-                    color: dark-bg ? #f0857b : #b3261e;
-                }
 
-                HorizontalLayout {
-                    alignment: start;
-                    Button {
-                        text: "Kill all and exit";
-                        clicked => { kill-all-exit(); }
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "Timing"; }
+                        TimingRow {
+                            title: "Check IP every";
+                            unit: "s";
+                            minimum: 1;
+                            maximum: 60;
+                            value <=> root.check-secs;
+                            edited(v) => { set-timing("check", v); }
+                        }
+                        TimingRow {
+                            title: "IP lookup timeout";
+                            unit: "s";
+                            minimum: 1;
+                            maximum: 30;
+                            value <=> root.lookup-timeout-secs;
+                            edited(v) => { set-timing("lookup-timeout", v); }
+                        }
+                        TimingRow {
+                            title: "Failed checks before kill";
+                            minimum: 1;
+                            maximum: 5;
+                            value <=> root.fail-limit;
+                            edited(v) => { set-timing("fail-limit", v); }
+                        }
+                        TimingRow {
+                            title: "Leak checks every";
+                            unit: "s";
+                            minimum: 10;
+                            maximum: 600;
+                            step: 10;
+                            value <=> root.leak-secs;
+                            edited(v) => { set-timing("leak", v); }
+                        }
+                        TimingRow {
+                            title: "Leak check timeout";
+                            unit: "s";
+                            minimum: 1;
+                            maximum: 30;
+                            value <=> root.leak-timeout-secs;
+                            edited(v) => { set-timing("leak-timeout", v); }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            TextButton {
+                                text: "Reset to defaults";
+                                clicked => { reset-timing(); }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 8px;
+                        vertical-stretch: 1;
+                        SectionLabel { text: "Trusted DNS providers"; }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            min-height: 64px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Ink.hairline;
+                            clip: true;
+                            if trusted-dns.length == 0: Empty { text: "No DNS providers trusted yet"; }
+                            ListView {
+                                for provider[i] in trusted-dns: HorizontalLayout {
+                                    height: 32px;
+                                    padding-left: 12px;
+                                    padding-right: 4px;
+                                    Text {
+                                        text: provider;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    IconButton {
+                                        glyph: Icons.remove;
+                                        label: "Stop trusting " + provider;
+                                        y: 2px;
+                                        clicked => { remove-dns(i); }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            TextButton {
+                                text: "Trust current DNS";
+                                clicked => { trust-dns(); }
+                            }
+                        }
+                    }
+
+                    if pending-dns != "": HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Trust " + pending-dns + "?";
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                        Button { text: "Add"; primary: true; clicked => { confirm-trust(); } }
+                        Button { text: "Cancel"; clicked => { cancel-trust(); } }
+                    }
+                    if message != "": Text {
+                        text: message;
+                        wrap: word-wrap;
+                        color: dark-bg ? #f0857b : #b3261e;
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: "Kill all and exit";
+                            clicked => { kill-all-exit(); }
+                        }
                     }
                 }
             }

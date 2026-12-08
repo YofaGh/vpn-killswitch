@@ -107,6 +107,7 @@ pub fn status_suffix(label: &str, v: &LeakVerdict) -> Option<String> {
 pub fn run_test(
     proxy: Option<&str>,
     cache: &mut HashMap<IpAddr, Provider>,
+    timeout: Duration,
 ) -> Result<Vec<(IpAddr, Provider)>, String> {
     let session = session_id();
     for n in 1..=5 {
@@ -117,7 +118,7 @@ pub fn run_test(
         None => None,
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
+        .timeout_global(Some(timeout))
         .proxy(proxy)
         .build()
         .into();
@@ -258,7 +259,7 @@ mod tests {
     #[test]
     #[ignore = "network: talks to ipleak.net"]
     fn live_test_sees_resolvers() {
-        let seen = run_test(None, &mut HashMap::new()).unwrap();
+        let seen = run_test(None, &mut HashMap::new(), Duration::from_secs(5)).unwrap();
         assert!(!seen.is_empty());
     }
 

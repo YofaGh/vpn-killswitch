@@ -4,6 +4,7 @@ mod config;
 mod decide;
 mod dnsleak;
 mod eventlog;
+mod flags;
 mod instance;
 mod ipv6leak;
 mod kill;
@@ -31,9 +32,6 @@ type Shared = Arc<Mutex<Config>>;
 /// Set when the settings file couldn't be read: saving would overwrite the user's real lists.
 static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(3);
-const DNS_INTERVAL: Duration = Duration::from_secs(30);
-
 /// Latest DNS and IPv6 leak verdicts, written by the leak thread, read by the watcher.
 static DNS_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
 static V6_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
@@ -41,6 +39,23 @@ static V6_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
 static IP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Wakes the leak thread early after a DNS or IPv6 setting changes.
 static DNS_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+/// Wakes the IP check early after a timing setting changes.
+static IP_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+fn wake_ip() {
+    if let Some(tx) = IP_WAKE.get() {
+        let _ = tx.send(());
+    }
+}
+
+fn timing(shared: &Shared) -> config::Timing {
+    shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .timing
+        .clone()
+}
 
 fn wake_dns() {
     if let Some(tx) = DNS_WAKE.get() {
@@ -117,6 +132,59 @@ fn refresh(ui: &AppWindow, cfg: &Config) {
             .collect::<Vec<_>>(),
     ));
     refresh_programs(ui, &cfg.programs);
+    let t = &cfg.timing;
+    ui.set_check_secs(t.check_secs as i32);
+    ui.set_lookup_timeout_secs(t.lookup_timeout_secs as i32);
+    ui.set_fail_limit(t.fail_limit as i32);
+    ui.set_leak_secs(t.leak_secs as i32);
+    ui.set_leak_timeout_secs(t.leak_timeout_secs as i32);
+}
+
+/// Wake whichever loop a timing key belongs to, so the new value counts now.
+/// Timing edits waiting to be saved: the last value per setting, in the order first touched.
+#[derive(Default)]
+struct TimingEdits(Vec<(String, i32)>);
+
+impl TimingEdits {
+    fn push(&mut self, key: &str, value: i32) {
+        match self.0.iter_mut().find(|(k, _)| k == key) {
+            Some(edit) => edit.1 = value,
+            None => self.0.push((key.to_string(), value)),
+        }
+    }
+    fn take(&mut self) -> Vec<(String, i32)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+thread_local! {
+    /// Clicks on a timing stepper are saved, logged and acted on once the user pauses.
+    static TIMING_EDITS: std::cell::RefCell<TimingEdits> = std::cell::RefCell::new(TimingEdits::default());
+    static TIMING_TIMER: slint::Timer = slint::Timer::default();
+}
+
+/// Keeps the last known place while ipleak.net is down and ipify reports the same IP,
+/// so the status (and the log) doesn't flip between "with place" and "without".
+fn fill_location(last: &mut Option<lookup::Located>, now: lookup::Located) -> lookup::Located {
+    if now.place.is_some() {
+        *last = Some(now.clone());
+        return now;
+    }
+    match last {
+        Some(known) if known.ip == now.ip => known.clone(),
+        _ => {
+            *last = None;
+            now
+        }
+    }
+}
+
+fn wake_for_timing(key: &str) {
+    if key.starts_with("leak") {
+        wake_dns();
+    } else {
+        wake_ip();
+    }
 }
 
 /// Redraw the program rows only. The watcher calls this every check.
@@ -158,6 +226,45 @@ fn update(ui: &AppWindow, shared: &Shared, change: impl FnOnce(&mut Config)) {
     refresh(ui, &cfg);
 }
 
+/// Set one timing value (clamped) from the Settings page. Returns the log line if it changed.
+fn apply_timing(t: &mut config::Timing, key: &str, value: i32) -> Option<String> {
+    let v = value.max(0) as u64;
+    let mut next = t.clone();
+    let line = match key {
+        "check" => {
+            next.check_secs = v;
+            next = next.clamped();
+            format!("Check IP every {} s", next.check_secs)
+        }
+        "lookup-timeout" => {
+            next.lookup_timeout_secs = v;
+            next = next.clamped();
+            format!("IP lookup timeout {} s", next.lookup_timeout_secs)
+        }
+        "fail-limit" => {
+            next.fail_limit = v.min(u32::MAX as u64) as u32;
+            next = next.clamped();
+            format!("Kill after {} failed checks", next.fail_limit)
+        }
+        "leak" => {
+            next.leak_secs = v;
+            next = next.clamped();
+            format!("Leak checks every {} s", next.leak_secs)
+        }
+        "leak-timeout" => {
+            next.leak_timeout_secs = v;
+            next = next.clamped();
+            format!("Leak check timeout {} s", next.leak_timeout_secs)
+        }
+        _ => return None,
+    };
+    if next == *t {
+        return None;
+    }
+    *t = next;
+    Some(line)
+}
+
 /// Is `ip` listed, switched on or off?
 fn whitelist_has(entries: &[config::WhitelistEntry], ip: IpAddr) -> bool {
     entries.iter().any(|e| e.ip.trim().parse() == Ok(ip))
@@ -180,13 +287,14 @@ fn add_whitelist(ui: &AppWindow, shared: &Shared, ip: IpAddr) {
 /// Look up the public IP off the UI thread, then run `then` back on it.
 fn lookup_then(
     ui: &AppWindow,
+    timeout: Duration,
     then: impl FnOnce(AppWindow, Result<IpAddr, String>) + Send + 'static,
 ) {
     ui.set_message("Checking your current IP…".into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result =
-            std::panic::catch_unwind(current_ip).unwrap_or_else(|_| Err("internal error".into()));
+        let result = std::panic::catch_unwind(|| current_ip(timeout).map(|l| l.ip))
+            .unwrap_or_else(|_| Err("internal error".into()));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_message(SharedString::new());
             then(ui, result);
@@ -194,21 +302,26 @@ fn lookup_then(
     });
 }
 
-fn current_ip() -> Result<IpAddr, String> {
+fn current_ip(timeout: Duration) -> Result<lookup::Located, String> {
     // Debug builds only: README screenshots show a documentation IP, not the real one.
     #[cfg(debug_assertions)]
     if let Some(ip) = std::env::var("VKS_DEMO_IP")
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        return Ok(ip);
+        return Ok(lookup::Located {
+            ip,
+            country_code: Some("DE".into()),
+            place: Some("Germany, Frankfurt".into()),
+        });
     }
-    lookup::public_ip(proxy::system_proxy().as_deref())
+    lookup::public_ip(proxy::system_proxy().as_deref(), timeout)
 }
 
 /// One DNS test. Debug builds: `VKS_DEMO_DNS` fakes a Cloudflare-only result for screenshots.
 fn dns_test(
     cache: &mut HashMap<IpAddr, config::Provider>,
+    timeout: Duration,
 ) -> Result<Vec<(IpAddr, config::Provider)>, String> {
     #[cfg(debug_assertions)]
     if std::env::var_os("VKS_DEMO_DNS").is_some() {
@@ -220,13 +333,15 @@ fn dns_test(
     }
     let proxy = proxy::system_proxy();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dnsleak::run_test(proxy.as_deref(), cache)
+        dnsleak::run_test(proxy.as_deref(), cache, timeout)
     }))
     .unwrap_or_else(|_| Err("internal error".into()))
 }
 
 /// One IPv6 check. Debug builds: `VKS_DEMO_DNS` also fakes "no IPv6 route" for screenshots.
-fn ipv6_test() -> (
+fn ipv6_test(
+    timeout: Duration,
+) -> (
     Result<config::Provider, String>,
     Option<(IpAddr, config::Provider)>,
 ) {
@@ -235,7 +350,7 @@ fn ipv6_test() -> (
         return (Err("demo".into()), None);
     }
     let proxy = proxy::system_proxy();
-    std::panic::catch_unwind(|| ipv6leak::run_check(proxy.as_deref()))
+    std::panic::catch_unwind(|| ipv6leak::run_check(proxy.as_deref(), timeout))
         .unwrap_or_else(|_| (Err("internal error".into()), None))
 }
 
@@ -264,35 +379,37 @@ fn publish(
     *prev = verdict;
 }
 
-/// Background loop for the DNS and IPv6 checks: every 30 s, or right away when woken.
+/// Background loop for the DNS and IPv6 checks: every `leak_secs`, or right away when woken.
 fn leak_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Receiver<()>) {
     let mut cache = HashMap::new();
     let (mut prev_dns, mut prev_v6) = (LeakVerdict::Idle, LeakVerdict::Idle);
     loop {
-        let (dns_on, v6_on, trusted) = {
+        let (dns_on, v6_on, trusted, t) = {
             let c = shared.lock().unwrap_or_else(|p| p.into_inner());
             let watching = !decide::parse_whitelist(&c.whitelist).is_empty();
             (
                 c.dns_check && watching,
                 c.ipv6_check && watching,
                 c.trusted_dns.clone(),
+                c.timing.clone(),
             )
         };
+        let timeout = Duration::from_secs(t.leak_timeout_secs);
         let dns = if dns_on && !trusted.is_empty() {
-            dnsleak::judge(true, &trusted, dns_test(&mut cache), &prev_dns)
+            dnsleak::judge(true, &trusted, dns_test(&mut cache, timeout), &prev_dns)
         } else {
             LeakVerdict::Idle
         };
         publish(&weak, "DNS", &DNS_VERDICT, &mut prev_dns, dns);
         let v6 = if v6_on {
-            let (vpn, seen) = ipv6_test();
+            let (vpn, seen) = ipv6_test(timeout);
             ipv6leak::judge(true, vpn, seen, &prev_v6)
         } else {
             LeakVerdict::Idle
         };
         publish(&weak, "IPv6", &V6_VERDICT, &mut prev_v6, v6);
         // Drain extra wakes so several quick changes cause one test.
-        if wake.recv_timeout(DNS_INTERVAL).is_ok() {
+        if wake.recv_timeout(Duration::from_secs(t.leak_secs)).is_ok() {
             while wake.try_recv().is_ok() {}
         }
     }
@@ -615,17 +732,20 @@ fn combine_status(
 
 /// Status for one check. With protection off nothing is killed and the status stays grey.
 /// `has_entries`: the whitelist lists IPs, even if all are switched off.
+/// `place`: where the current IP is, shown after OK and OFF.
 fn verdict_status(
     verdict: &Verdict,
     protection: bool,
     has_entries: bool,
+    place: Option<&str>,
 ) -> (&'static str, String) {
+    let at = place.map(|p| format!(" · {p}")).unwrap_or_default();
     let (kind, text) = match verdict {
         Verdict::Idle if has_entries => ("idle", "All IPs are switched off".to_string()),
         Verdict::Idle => ("idle", "Add an IP to start watching".to_string()),
-        Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip})")),
+        Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip}){at}")),
         Verdict::Warn(reason) => ("warn", reason.clone()),
-        Verdict::Kill(reason) => ("off", format!("VPN OFF: {reason}")),
+        Verdict::Kill(reason) => ("off", format!("VPN OFF: {reason}{at}")),
     };
     if protection {
         (kind, text)
@@ -635,7 +755,7 @@ fn verdict_status(
 }
 
 /// Background loop: check, decide, kill, report. Never overlaps itself.
-fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
+fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Receiver<()>) {
     let mut decider = Decider::default();
     let mut sys = match sysinfo::System::new() {
         Ok(sys) => sys,
@@ -646,6 +766,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                     &ui,
                     "off",
                     &format!("Cannot watch: failed to read processes ({e})"),
+                    None,
                 );
             });
             return;
@@ -653,8 +774,12 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     };
     let mut last_kill: Option<String> = None;
     let mut last_status: Option<(&'static str, String)> = None;
+    let mut last_location: Option<lookup::Located> = None;
     loop {
+        let t = timing(&shared);
+        decider.set_fail_limit(t.fail_limit);
         let mut killed_now: Option<String> = None;
+        let mut country: Option<String> = None;
         let (kind, mut text) = guarded(|| {
             let (whitelist, has_entries) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -663,7 +788,11 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                     !c.whitelist.is_empty(),
                 )
             };
-            let verdict = decider.step(&whitelist, current_ip());
+            let looked = current_ip(Duration::from_secs(t.lookup_timeout_secs))
+                .map(|l| fill_location(&mut last_location, l));
+            let place = looked.as_ref().ok().and_then(|l| l.place.clone());
+            country = looked.as_ref().ok().and_then(|l| l.country_code.clone());
+            let verdict = decider.step(&whitelist, looked.map(|l| l.ip));
             // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
             let (programs, protection) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -710,7 +839,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                 refresh_programs(&ui, &programs);
             });
             combine_status(
-                verdict_status(&verdict, protection, has_entries),
+                verdict_status(&verdict, protection, has_entries, place.as_deref()),
                 &[("DNS", &dns), ("IPv6", &v6)],
                 protection,
             )
@@ -729,12 +858,15 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
             text = format!("{text}  ·  {note}");
         }
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            show_status(&ui, kind, &text);
+            show_status(&ui, kind, &text, country.as_deref());
             for e in &events {
                 log_event(&ui, e);
             }
         });
-        std::thread::sleep(CHECK_INTERVAL);
+        // Drain extra wakes so several quick changes cause one check.
+        if wake.recv_timeout(Duration::from_secs(t.check_secs)).is_ok() {
+            while wake.try_recv().is_ok() {}
+        }
     }
 }
 
@@ -763,8 +895,28 @@ thread_local! {
     static TRAY: std::cell::RefCell<Option<tray_icon::TrayIcon>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Shows a status in the window and the tray. UI thread only.
-fn show_status(ui: &AppWindow, kind: &str, text: &str) {
+thread_local! {
+    /// Decoded flags, so a check every few seconds doesn't decode the PNG again.
+    static FLAGS: std::cell::RefCell<HashMap<String, slint::Image>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Shows a status in the window and the tray, with the country's flag when known. UI thread only.
+fn show_status(ui: &AppWindow, kind: &str, text: &str, flag: Option<&str>) {
+    let image = flag.and_then(|code| {
+        FLAGS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(img) = cache.get(code) {
+                return Some(img.clone());
+            }
+            let img = slint::Image::load_from_data(flags::png(code)?, Some("png")).ok()?;
+            cache.insert(code.to_string(), img.clone());
+            Some(img)
+        })
+    });
+    ui.set_has_flag(image.is_some());
+    if let Some(img) = image {
+        ui.set_status_flag(img);
+    }
     ui.set_status_kind(kind.into());
     ui.set_status_text(text.into());
     TRAY.with(|tray| {
@@ -991,6 +1143,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_pinned(cfg.pinned);
     ui.set_theme(cfg.theme.as_str().into());
     ui.invoke_apply_theme();
+    // Debug builds only: open Settings at start, for screenshots.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("VKS_DEMO_SETTINGS").is_some() {
+        ui.set_settings_open(true);
+    }
     ui.set_auto_update(cfg.auto_update);
     ui.set_update_status(format!("Version {VERSION}").into());
     let shared: Shared = Arc::new(Mutex::new(cfg));
@@ -1001,20 +1158,25 @@ fn main() -> Result<(), slint::PlatformError> {
         let s = s.clone();
         let text = text.to_string();
         let ui = w.unwrap();
-        lookup_then(&ui, move |ui, current| {
-            match decide::check_typed_ip(&text, current) {
+        let timeout = Duration::from_secs(timing(&s).lookup_timeout_secs);
+        lookup_then(
+            &ui,
+            timeout,
+            move |ui, current| match decide::check_typed_ip(&text, current) {
                 Ok(ip) => {
                     add_whitelist(&ui, &s, ip);
                     ui.set_ip_draft(SharedString::new());
                 }
                 Err(msg) => ui.set_message(msg.into()),
-            }
-        });
+            },
+        );
     });
 
+    let s = shared.clone();
     let w = ui.as_weak();
     ui.on_add_current_ip(move || {
-        lookup_then(&w.unwrap(), |ui, current| match current {
+        let timeout = Duration::from_secs(timing(&s).lookup_timeout_secs);
+        lookup_then(&w.unwrap(), timeout, |ui, current| match current {
             Ok(ip) => ui.set_pending_ip(ip.to_string().into()),
             Err(e) => ui.set_message(format!("Could not check your current IP: {e}").into()),
         });
@@ -1046,6 +1208,49 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(e) = removed {
             log_event(&ui, &format!("Removed {} from the whitelist", e.ip));
             wake_dns(); // drop a stale DNS/IPv6 verdict now, not up to 30 s later
+        }
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_timing(move |key, value| {
+        TIMING_EDITS.with(|e| e.borrow_mut().push(&key, value));
+        let (s, w) = (s.clone(), w.clone());
+        TIMING_TIMER.with(|t| {
+            t.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(700),
+                move || {
+                    let Some(ui) = w.upgrade() else { return };
+                    for (key, value) in TIMING_EDITS.with(|e| e.borrow_mut().take()) {
+                        let mut line = None;
+                        update(&ui, &s, |c| line = apply_timing(&mut c.timing, &key, value));
+                        if let Some(line) = line {
+                            log_event(&ui, &line);
+                            wake_for_timing(&key);
+                        }
+                    }
+                },
+            )
+        });
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_reset_timing(move || {
+        let ui = w.unwrap();
+        // Unsaved clicks would otherwise land after the reset.
+        TIMING_TIMER.with(|t| t.stop());
+        TIMING_EDITS.with(|e| e.borrow_mut().take());
+        let mut changed = false;
+        update(&ui, &s, |c| {
+            changed = c.timing != config::Timing::default();
+            c.timing = config::Timing::default();
+        });
+        if changed {
+            log_event(&ui, "Timing reset to defaults");
+            wake_ip();
+            wake_dns();
         }
     });
 
@@ -1156,6 +1361,7 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 "Paused · checking…"
             },
+            None,
         );
     });
 
@@ -1243,7 +1449,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let s = s.clone();
         std::thread::spawn(move || {
-            let result = dns_test(&mut HashMap::new());
+            let timeout = Duration::from_secs(timing(&s).leak_timeout_secs);
+            let result = dns_test(&mut HashMap::new(), timeout);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_message(SharedString::new());
                 match result {
@@ -1377,7 +1584,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     let s = shared.clone();
-    std::thread::spawn(move || watch(weak, s));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = IP_WAKE.set(tx);
+    std::thread::spawn(move || watch(weak, s, rx));
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -1470,13 +1679,86 @@ mod tests {
     }
 
     #[test]
+    fn apply_timing_clamps_and_logs() {
+        let mut t = config::Timing::default();
+        assert_eq!(
+            apply_timing(&mut t, "check", 5).as_deref(),
+            Some("Check IP every 5 s")
+        );
+        assert_eq!(apply_timing(&mut t, "check", 5), None); // unchanged
+        assert_eq!(
+            apply_timing(&mut t, "fail-limit", 9).as_deref(),
+            Some("Kill after 5 failed checks")
+        );
+        assert_eq!(
+            apply_timing(&mut t, "leak", 1).as_deref(),
+            Some("Leak checks every 10 s")
+        );
+        assert_eq!(apply_timing(&mut t, "nope", 1), None);
+        assert_eq!((t.check_secs, t.fail_limit, t.leak_secs), (5, 5, 10));
+    }
+
+    #[test]
+    fn timing_edits_coalesce_per_setting() {
+        let mut e = TimingEdits::default();
+        e.push("check", 6);
+        e.push("leak", 40);
+        e.push("check", 60);
+        assert_eq!(
+            e.take(),
+            vec![("check".to_string(), 60), ("leak".to_string(), 40)]
+        );
+        assert!(e.take().is_empty());
+    }
+
+    #[test]
+    fn location_kept_when_fallback_has_none() {
+        let de = |ip: &str| lookup::Located {
+            ip: ip.parse().unwrap(),
+            country_code: Some("DE".into()),
+            place: Some("Germany".into()),
+        };
+        let bare = |ip: &str| lookup::Located {
+            ip: ip.parse().unwrap(),
+            country_code: None,
+            place: None,
+        };
+        let mut last = None;
+        assert_eq!(fill_location(&mut last, de("1.2.3.4")), de("1.2.3.4"));
+        // ipify answered for the same IP: keep the place, so the status doesn't flicker.
+        assert_eq!(fill_location(&mut last, bare("1.2.3.4")), de("1.2.3.4"));
+        // A different IP never borrows the old place.
+        assert_eq!(fill_location(&mut last, bare("5.6.7.8")), bare("5.6.7.8"));
+        assert_eq!(fill_location(&mut last, bare("1.2.3.4")), bare("1.2.3.4"));
+    }
+
+    #[test]
+    fn status_shows_place() {
+        let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
+        assert_eq!(
+            verdict_status(&ok, true, true, Some("Germany, Frankfurt")).1,
+            "VPN OK (1.2.3.4) · Germany, Frankfurt"
+        );
+        assert_eq!(verdict_status(&ok, true, true, None).1, "VPN OK (1.2.3.4)");
+        let off = Verdict::Kill("IP 5.6.7.8 not in whitelist".into());
+        assert_eq!(
+            verdict_status(&off, true, true, Some("Iran")).1,
+            "VPN OFF: IP 5.6.7.8 not in whitelist · Iran"
+        );
+        assert_eq!(
+            verdict_status(&Verdict::Warn("x".into()), true, true, Some("Iran")).1,
+            "x"
+        );
+    }
+
+    #[test]
     fn idle_text_says_why() {
         assert_eq!(
-            verdict_status(&Verdict::Idle, true, false).1,
+            verdict_status(&Verdict::Idle, true, false, None).1,
             "Add an IP to start watching"
         );
         assert_eq!(
-            verdict_status(&Verdict::Idle, true, true).1,
+            verdict_status(&Verdict::Idle, true, true, None).1,
             "All IPs are switched off"
         );
     }
@@ -1494,17 +1776,17 @@ mod tests {
     #[test]
     fn paused_never_red_and_says_so() {
         let kill = Verdict::Kill("IP 1.1.1.1 not in whitelist".into());
-        assert_eq!(verdict_status(&kill, true, false).0, "off");
-        let (kind, text) = verdict_status(&kill, false, false);
+        assert_eq!(verdict_status(&kill, true, false, None).0, "off");
+        let (kind, text) = verdict_status(&kill, false, false, None);
         assert_eq!(kind, "idle");
         assert_eq!(text, "Paused · VPN OFF: IP 1.1.1.1 not in whitelist");
         let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
         assert_eq!(
-            verdict_status(&ok, false, false),
+            verdict_status(&ok, false, false, None),
             ("idle", "Paused · VPN OK (1.2.3.4)".to_string())
         );
         assert_eq!(
-            verdict_status(&ok, true, false),
+            verdict_status(&ok, true, false, None),
             ("ok", "VPN OK (1.2.3.4)".to_string())
         );
     }

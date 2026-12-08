@@ -20,6 +20,54 @@ pub struct Config {
     pub ipv6_check: bool,
     /// Check GitHub for a newer release on start and daily.
     pub auto_update: bool,
+    pub timing: Timing,
+}
+
+/// How often and how patiently the app checks. Ranges keep protection from being tuned away.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Timing {
+    pub check_secs: u64,
+    /// Per service: ipleak.net, then the ipify fallback.
+    pub lookup_timeout_secs: u64,
+    /// Failed lookups in a row before programs are killed.
+    pub fail_limit: u32,
+    pub leak_secs: u64,
+    pub leak_timeout_secs: u64,
+}
+
+pub const CHECK_SECS: (u64, u64) = (1, 60);
+pub const LOOKUP_TIMEOUT_SECS: (u64, u64) = (1, 30);
+pub const FAIL_LIMIT: (u32, u32) = (1, 5);
+pub const LEAK_SECS: (u64, u64) = (10, 600);
+pub const LEAK_TIMEOUT_SECS: (u64, u64) = (1, 30);
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            check_secs: 3,
+            lookup_timeout_secs: 3,
+            fail_limit: 2,
+            leak_secs: 30,
+            leak_timeout_secs: 5,
+        }
+    }
+}
+
+impl Timing {
+    pub fn clamped(&self) -> Timing {
+        Timing {
+            check_secs: self.check_secs.clamp(CHECK_SECS.0, CHECK_SECS.1),
+            lookup_timeout_secs: self
+                .lookup_timeout_secs
+                .clamp(LOOKUP_TIMEOUT_SECS.0, LOOKUP_TIMEOUT_SECS.1),
+            fail_limit: self.fail_limit.clamp(FAIL_LIMIT.0, FAIL_LIMIT.1),
+            leak_secs: self.leak_secs.clamp(LEAK_SECS.0, LEAK_SECS.1),
+            leak_timeout_secs: self
+                .leak_timeout_secs
+                .clamp(LEAK_TIMEOUT_SECS.0, LEAK_TIMEOUT_SECS.1),
+        }
+    }
 }
 
 /// A DNS provider, matched by its network (AS) number; the name is for display.
@@ -42,6 +90,7 @@ impl Default for Config {
             trusted_dns: Vec::new(),
             ipv6_check: false,
             auto_update: true,
+            timing: Timing::default(),
         }
     }
 }
@@ -165,10 +214,11 @@ pub fn load(path: &Path) -> Result<Config, String> {
         Err(e) => return Err(format!("Could not read settings ({e})")),
     };
     // Windows tools (PowerShell 5, old Notepad) may write a UTF-8 BOM.
-    let parsed = std::str::from_utf8(&bytes)
+    let parsed: Option<Config> = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok());
-    if let Some(cfg) = parsed {
+    if let Some(mut cfg) = parsed {
+        cfg.timing = cfg.timing.clamped();
         return Ok(cfg);
     }
     let mut bad = path.as_os_str().to_owned();
@@ -254,6 +304,10 @@ mod tests {
             dns_check: true,
             ipv6_check: true,
             auto_update: false,
+            timing: Timing {
+                check_secs: 7,
+                ..Timing::default()
+            },
             trusted_dns: vec![Provider {
                 asn: 13335,
                 name: "Cloudflare, Inc.".into(),
@@ -347,6 +401,45 @@ mod tests {
         std::fs::write(&path, r#"{"whitelist":["1.2.3.4"]}"#).unwrap();
         let cfg = load(&path).unwrap();
         assert_eq!((cfg.whitelist.len(), cfg.programs.len()), (1, 0));
+    }
+
+    #[test]
+    fn old_file_gets_default_timing() {
+        let cfg: Config = serde_json::from_str(r#"{"whitelist":[]}"#).unwrap();
+        assert_eq!(cfg.timing, Timing::default());
+        let t = cfg.timing;
+        assert_eq!(
+            (
+                t.check_secs,
+                t.lookup_timeout_secs,
+                t.fail_limit,
+                t.leak_secs,
+                t.leak_timeout_secs
+            ),
+            (3, 3, 2, 30, 5)
+        );
+    }
+
+    #[test]
+    fn timing_clamped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"timing":{"check_secs":0,"lookup_timeout_secs":999,"fail_limit":0,"leak_secs":1,"leak_timeout_secs":100}}"#,
+        )
+        .unwrap();
+        let t = load(&path).unwrap().timing;
+        assert_eq!(
+            (
+                t.check_secs,
+                t.lookup_timeout_secs,
+                t.fail_limit,
+                t.leak_secs,
+                t.leak_timeout_secs
+            ),
+            (1, 30, 1, 10, 30)
+        );
     }
 
     #[test]

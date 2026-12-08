@@ -183,8 +183,19 @@ fn show_status(ui: &AppWindow, kind: &str, text: &str) {
 /// Show the window with the blended title bar. UI thread only.
 fn show_window(ui: &AppWindow) {
     if ui.show().is_ok() {
-        titlebar::blend(ui.window(), ui.get_background_color());
+        blend_titlebar_soon(ui);
     }
+}
+
+/// The native window appears a moment after `show()`; retry every 50 ms for up to 2 s.
+fn blend_titlebar_soon(ui: &AppWindow) {
+    fn attempt(weak: slint::Weak<AppWindow>, tries_left: u32) {
+        let Some(ui) = weak.upgrade() else { return };
+        if !titlebar::blend(ui.window(), ui.get_background_color()) && tries_left > 0 {
+            slint::Timer::single_shot(Duration::from_millis(50), move || attempt(weak, tries_left - 1));
+        }
+    }
+    attempt(ui.as_weak(), 40);
 }
 
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
@@ -334,7 +345,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Closing the window only hides it; the loop (and protection) runs until tray Quit.
     ui.show()?;
-    titlebar::blend(ui.window(), ui.get_background_color());
+    blend_titlebar_soon(&ui);
     slint::run_event_loop_until_quit()
 }
 

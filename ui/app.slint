@@ -1,7 +1,10 @@
-import { Button, LineEdit, ListView, GroupBox, HorizontalBox, VerticalBox } from "std-widgets.slint";
+import { Button, LineEdit, ListView, GroupBox, HorizontalBox, VerticalBox, Palette } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
     title: "VPN Kill Switch";
+    icon: @image-url("icon.svg");
+    // Read by Rust to paint the native title bar the same colour.
+    out property <color> background-color: Palette.background;
     min-width: 720px;
     min-height: 460px;
 

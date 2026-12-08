@@ -5,6 +5,7 @@ mod decide;
 mod instance;
 mod kill;
 mod lookup;
+mod titlebar;
 mod proxy;
 
 use std::net::IpAddr;
@@ -179,6 +180,13 @@ fn show_status(ui: &AppWindow, kind: &str, text: &str) {
     });
 }
 
+/// Show the window with the blended title bar. UI thread only.
+fn show_window(ui: &AppWindow) {
+    if ui.show().is_ok() {
+        titlebar::blend(ui.window(), ui.get_background_color());
+    }
+}
+
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
 fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -195,7 +203,7 @@ fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error:
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         if e.id == show_id {
             let _ = weak.upgrade_in_event_loop(|ui| {
-                let _ = ui.show();
+                show_window(&ui);
             });
         } else if e.id == quit_id {
             let _ = slint::invoke_from_event_loop(|| {
@@ -207,7 +215,7 @@ fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error:
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
             let _ = weak.upgrade_in_event_loop(|ui| {
-                let _ = ui.show();
+                show_window(&ui);
             });
         }
     }));
@@ -312,7 +320,7 @@ fn main() -> Result<(), slint::PlatformError> {
     std::thread::spawn(move || {
         instance::wait_for_show(show_signal, || {
             weak.upgrade_in_event_loop(|ui| {
-                let _ = ui.show();
+                show_window(&ui);
             })
             .is_ok()
         })
@@ -326,6 +334,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Closing the window only hides it; the loop (and protection) runs until tray Quit.
     ui.show()?;
+    titlebar::blend(ui.window(), ui.get_background_color());
     slint::run_event_loop_until_quit()
 }
 

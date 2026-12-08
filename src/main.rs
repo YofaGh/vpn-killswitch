@@ -31,9 +31,6 @@ type Shared = Arc<Mutex<Config>>;
 /// Set when the settings file couldn't be read: saving would overwrite the user's real lists.
 static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(3);
-const DNS_INTERVAL: Duration = Duration::from_secs(30);
-
 /// Latest DNS and IPv6 leak verdicts, written by the leak thread, read by the watcher.
 static DNS_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
 static V6_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
@@ -41,6 +38,23 @@ static V6_VERDICT: Mutex<LeakVerdict> = Mutex::new(LeakVerdict::Idle);
 static IP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Wakes the leak thread early after a DNS or IPv6 setting changes.
 static DNS_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+/// Wakes the IP check early after a timing setting changes.
+static IP_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+fn wake_ip() {
+    if let Some(tx) = IP_WAKE.get() {
+        let _ = tx.send(());
+    }
+}
+
+fn timing(shared: &Shared) -> config::Timing {
+    shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .timing
+        .clone()
+}
 
 fn wake_dns() {
     if let Some(tx) = DNS_WAKE.get() {
@@ -117,6 +131,21 @@ fn refresh(ui: &AppWindow, cfg: &Config) {
             .collect::<Vec<_>>(),
     ));
     refresh_programs(ui, &cfg.programs);
+    let t = &cfg.timing;
+    ui.set_check_secs(t.check_secs as i32);
+    ui.set_lookup_timeout_secs(t.lookup_timeout_secs as i32);
+    ui.set_fail_limit(t.fail_limit as i32);
+    ui.set_leak_secs(t.leak_secs as i32);
+    ui.set_leak_timeout_secs(t.leak_timeout_secs as i32);
+}
+
+/// Wake whichever loop a timing key belongs to, so the new value counts now.
+fn wake_for_timing(key: &str) {
+    if key.starts_with("leak") {
+        wake_dns();
+    } else {
+        wake_ip();
+    }
 }
 
 /// Redraw the program rows only. The watcher calls this every check.
@@ -219,13 +248,14 @@ fn add_whitelist(ui: &AppWindow, shared: &Shared, ip: IpAddr) {
 /// Look up the public IP off the UI thread, then run `then` back on it.
 fn lookup_then(
     ui: &AppWindow,
+    timeout: Duration,
     then: impl FnOnce(AppWindow, Result<IpAddr, String>) + Send + 'static,
 ) {
     ui.set_message("Checking your current IP…".into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result =
-            std::panic::catch_unwind(current_ip).unwrap_or_else(|_| Err("internal error".into()));
+        let result = std::panic::catch_unwind(|| current_ip(timeout))
+            .unwrap_or_else(|_| Err("internal error".into()));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_message(SharedString::new());
             then(ui, result);
@@ -233,7 +263,7 @@ fn lookup_then(
     });
 }
 
-fn current_ip() -> Result<IpAddr, String> {
+fn current_ip(timeout: Duration) -> Result<IpAddr, String> {
     // Debug builds only: README screenshots show a documentation IP, not the real one.
     #[cfg(debug_assertions)]
     if let Some(ip) = std::env::var("VKS_DEMO_IP")
@@ -242,12 +272,13 @@ fn current_ip() -> Result<IpAddr, String> {
     {
         return Ok(ip);
     }
-    lookup::public_ip(proxy::system_proxy().as_deref())
+    lookup::public_ip(proxy::system_proxy().as_deref(), timeout)
 }
 
 /// One DNS test. Debug builds: `VKS_DEMO_DNS` fakes a Cloudflare-only result for screenshots.
 fn dns_test(
     cache: &mut HashMap<IpAddr, config::Provider>,
+    timeout: Duration,
 ) -> Result<Vec<(IpAddr, config::Provider)>, String> {
     #[cfg(debug_assertions)]
     if std::env::var_os("VKS_DEMO_DNS").is_some() {
@@ -259,13 +290,15 @@ fn dns_test(
     }
     let proxy = proxy::system_proxy();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dnsleak::run_test(proxy.as_deref(), cache)
+        dnsleak::run_test(proxy.as_deref(), cache, timeout)
     }))
     .unwrap_or_else(|_| Err("internal error".into()))
 }
 
 /// One IPv6 check. Debug builds: `VKS_DEMO_DNS` also fakes "no IPv6 route" for screenshots.
-fn ipv6_test() -> (
+fn ipv6_test(
+    timeout: Duration,
+) -> (
     Result<config::Provider, String>,
     Option<(IpAddr, config::Provider)>,
 ) {
@@ -274,7 +307,7 @@ fn ipv6_test() -> (
         return (Err("demo".into()), None);
     }
     let proxy = proxy::system_proxy();
-    std::panic::catch_unwind(|| ipv6leak::run_check(proxy.as_deref()))
+    std::panic::catch_unwind(|| ipv6leak::run_check(proxy.as_deref(), timeout))
         .unwrap_or_else(|_| (Err("internal error".into()), None))
 }
 
@@ -303,35 +336,37 @@ fn publish(
     *prev = verdict;
 }
 
-/// Background loop for the DNS and IPv6 checks: every 30 s, or right away when woken.
+/// Background loop for the DNS and IPv6 checks: every `leak_secs`, or right away when woken.
 fn leak_watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Receiver<()>) {
     let mut cache = HashMap::new();
     let (mut prev_dns, mut prev_v6) = (LeakVerdict::Idle, LeakVerdict::Idle);
     loop {
-        let (dns_on, v6_on, trusted) = {
+        let (dns_on, v6_on, trusted, t) = {
             let c = shared.lock().unwrap_or_else(|p| p.into_inner());
             let watching = !decide::parse_whitelist(&c.whitelist).is_empty();
             (
                 c.dns_check && watching,
                 c.ipv6_check && watching,
                 c.trusted_dns.clone(),
+                c.timing.clone(),
             )
         };
+        let timeout = Duration::from_secs(t.leak_timeout_secs);
         let dns = if dns_on && !trusted.is_empty() {
-            dnsleak::judge(true, &trusted, dns_test(&mut cache), &prev_dns)
+            dnsleak::judge(true, &trusted, dns_test(&mut cache, timeout), &prev_dns)
         } else {
             LeakVerdict::Idle
         };
         publish(&weak, "DNS", &DNS_VERDICT, &mut prev_dns, dns);
         let v6 = if v6_on {
-            let (vpn, seen) = ipv6_test();
+            let (vpn, seen) = ipv6_test(timeout);
             ipv6leak::judge(true, vpn, seen, &prev_v6)
         } else {
             LeakVerdict::Idle
         };
         publish(&weak, "IPv6", &V6_VERDICT, &mut prev_v6, v6);
         // Drain extra wakes so several quick changes cause one test.
-        if wake.recv_timeout(DNS_INTERVAL).is_ok() {
+        if wake.recv_timeout(Duration::from_secs(t.leak_secs)).is_ok() {
             while wake.try_recv().is_ok() {}
         }
     }
@@ -674,7 +709,7 @@ fn verdict_status(
 }
 
 /// Background loop: check, decide, kill, report. Never overlaps itself.
-fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
+fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Receiver<()>) {
     let mut decider = Decider::default();
     let mut sys = match sysinfo::System::new() {
         Ok(sys) => sys,
@@ -693,6 +728,8 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     let mut last_kill: Option<String> = None;
     let mut last_status: Option<(&'static str, String)> = None;
     loop {
+        let t = timing(&shared);
+        decider.set_fail_limit(t.fail_limit);
         let mut killed_now: Option<String> = None;
         let (kind, mut text) = guarded(|| {
             let (whitelist, has_entries) = {
@@ -702,7 +739,10 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                     !c.whitelist.is_empty(),
                 )
             };
-            let verdict = decider.step(&whitelist, current_ip());
+            let verdict = decider.step(
+                &whitelist,
+                current_ip(Duration::from_secs(t.lookup_timeout_secs)),
+            );
             // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
             let (programs, protection) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -773,7 +813,10 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                 log_event(&ui, e);
             }
         });
-        std::thread::sleep(CHECK_INTERVAL);
+        // Drain extra wakes so several quick changes cause one check.
+        if wake.recv_timeout(Duration::from_secs(t.check_secs)).is_ok() {
+            while wake.try_recv().is_ok() {}
+        }
     }
 }
 
@@ -1030,6 +1073,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_pinned(cfg.pinned);
     ui.set_theme(cfg.theme.as_str().into());
     ui.invoke_apply_theme();
+    // Debug builds only: open Settings at start, for screenshots.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("VKS_DEMO_SETTINGS").is_some() {
+        ui.set_settings_open(true);
+    }
     ui.set_auto_update(cfg.auto_update);
     ui.set_update_status(format!("Version {VERSION}").into());
     let shared: Shared = Arc::new(Mutex::new(cfg));
@@ -1040,20 +1088,25 @@ fn main() -> Result<(), slint::PlatformError> {
         let s = s.clone();
         let text = text.to_string();
         let ui = w.unwrap();
-        lookup_then(&ui, move |ui, current| {
-            match decide::check_typed_ip(&text, current) {
+        let timeout = Duration::from_secs(timing(&s).lookup_timeout_secs);
+        lookup_then(
+            &ui,
+            timeout,
+            move |ui, current| match decide::check_typed_ip(&text, current) {
                 Ok(ip) => {
                     add_whitelist(&ui, &s, ip);
                     ui.set_ip_draft(SharedString::new());
                 }
                 Err(msg) => ui.set_message(msg.into()),
-            }
-        });
+            },
+        );
     });
 
+    let s = shared.clone();
     let w = ui.as_weak();
     ui.on_add_current_ip(move || {
-        lookup_then(&w.unwrap(), |ui, current| match current {
+        let timeout = Duration::from_secs(timing(&s).lookup_timeout_secs);
+        lookup_then(&w.unwrap(), timeout, |ui, current| match current {
             Ok(ip) => ui.set_pending_ip(ip.to_string().into()),
             Err(e) => ui.set_message(format!("Could not check your current IP: {e}").into()),
         });
@@ -1085,6 +1138,34 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(e) = removed {
             log_event(&ui, &format!("Removed {} from the whitelist", e.ip));
             wake_dns(); // drop a stale DNS/IPv6 verdict now, not up to 30 s later
+        }
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_timing(move |key, value| {
+        let ui = w.unwrap();
+        let mut line = None;
+        update(&ui, &s, |c| line = apply_timing(&mut c.timing, &key, value));
+        if let Some(line) = line {
+            log_event(&ui, &line);
+            wake_for_timing(&key);
+        }
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_reset_timing(move || {
+        let ui = w.unwrap();
+        let mut changed = false;
+        update(&ui, &s, |c| {
+            changed = c.timing != config::Timing::default();
+            c.timing = config::Timing::default();
+        });
+        if changed {
+            log_event(&ui, "Timing reset to defaults");
+            wake_ip();
+            wake_dns();
         }
     });
 
@@ -1282,7 +1363,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let s = s.clone();
         std::thread::spawn(move || {
-            let result = dns_test(&mut HashMap::new());
+            let timeout = Duration::from_secs(timing(&s).leak_timeout_secs);
+            let result = dns_test(&mut HashMap::new(), timeout);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_message(SharedString::new());
                 match result {
@@ -1416,7 +1498,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     let s = shared.clone();
-    std::thread::spawn(move || watch(weak, s));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = IP_WAKE.set(tx);
+    std::thread::spawn(move || watch(weak, s, rx));
 
     let weak = ui.as_weak();
     std::thread::spawn(move || {

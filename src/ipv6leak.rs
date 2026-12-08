@@ -48,10 +48,13 @@ pub fn judge(
 }
 
 /// One check: the VPN's provider through `proxy`, then IPv6 directly.
-pub fn run_check(proxy: Option<&str>) -> (Result<Provider, String>, Option<(IpAddr, Provider)>) {
+pub fn run_check(
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> (Result<Provider, String>, Option<(IpAddr, Provider)>) {
     let agent = |proxy: Option<ureq::Proxy>| -> ureq::Agent {
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
+            .timeout_global(Some(timeout))
             .proxy(proxy)
             .build()
             .into()
@@ -104,7 +107,7 @@ mod tests {
     #[test]
     #[ignore = "network: talks to ipleak.net"]
     fn live_check_runs() {
-        let (vpn, v6) = run_check(None);
+        let (vpn, v6) = run_check(None, Duration::from_secs(5));
         // Either no IPv6 route, or both sides answered.
         assert!(v6.is_none() || vpn.is_ok(), "{vpn:?}");
     }

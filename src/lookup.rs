@@ -17,14 +17,14 @@ pub fn parse_ipify(body: &str) -> Option<IpAddr> {
 }
 
 /// Public IP via ipleak, falling back to ipify; through `proxy` when given.
-pub fn public_ip(proxy: Option<&str>) -> Result<IpAddr, String> {
+pub fn public_ip(proxy: Option<&str>, timeout: Duration) -> Result<IpAddr, String> {
     let proxy = match proxy {
         // A broken proxy URL must fail the lookup (fail closed), not silently go direct.
         Some(url) => Some(ureq::Proxy::new(url).map_err(|e| format!("bad proxy {url}: {e}"))?),
         None => None,
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
+        .timeout_global(Some(timeout))
         .proxy(proxy) // explicit, so ureq never picks up proxy env vars on its own
         .build()
         .into();
@@ -79,13 +79,16 @@ mod tests {
     #[test]
     fn socks_proxy_fails_instead_of_panicking() {
         // Nothing listens on port 1: must be a plain Err, never a panic.
-        assert!(public_ip(Some("socks5://127.0.0.1:1")).is_err());
+        assert!(public_ip(Some("socks5://127.0.0.1:1"), Duration::from_secs(3)).is_err());
     }
 
     #[test]
     #[ignore]
     fn live_lookup() {
         let proxy = crate::proxy::system_proxy();
-        println!("proxy={proxy:?} ip={:?}", public_ip(proxy.as_deref()));
+        println!(
+            "proxy={proxy:?} ip={:?}",
+            public_ip(proxy.as_deref(), Duration::from_secs(3))
+        );
     }
 }

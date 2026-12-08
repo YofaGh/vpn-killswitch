@@ -109,8 +109,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
         Err(e) => {
             // Without a process list nothing can be killed: say so loudly instead of looking protected.
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_status_kind("off".into());
-                ui.set_status_text(format!("Cannot watch: failed to read processes ({e})").into());
+                show_status(&ui, "off", &format!("Cannot watch: failed to read processes ({e})"));
             });
             return;
         }
@@ -138,12 +137,46 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
         if let Some(note) = &last_kill {
             text = format!("{text}  ·  {note}");
         }
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            ui.set_status_kind(kind.into());
-            ui.set_status_text(text.into());
-        });
+        let _ = weak.upgrade_in_event_loop(move |ui| show_status(&ui, kind, &text));
         std::thread::sleep(CHECK_INTERVAL);
     }
+}
+
+/// Solid 16x16 square in the same colour as the window's status dot.
+fn tray_rgba(kind: &str) -> Vec<u8> {
+    let rgb: [u8; 3] = match kind {
+        "ok" => [0x2e, 0x9d, 0x4d],
+        "off" => [0xd9, 0x3a, 0x3a],
+        "warn" => [0xe0, 0xa0, 0x20],
+        _ => [0x8a, 0x8a, 0x8a],
+    };
+    [rgb[0], rgb[1], rgb[2], 0xff].repeat(16 * 16)
+}
+
+/// Windows cuts tray tooltips at 127 characters.
+fn tray_tooltip(status: &str) -> String {
+    let full = format!("VPN Kill Switch: {status}");
+    if full.chars().count() <= 127 {
+        return full;
+    }
+    full.chars().take(126).chain(std::iter::once('…')).collect()
+}
+
+thread_local! {
+    /// The tray lives on the UI thread (it isn't Send); status updates run there too.
+    static TRAY: std::cell::RefCell<Option<tray_icon::TrayIcon>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Shows a status in the window and the tray. UI thread only.
+fn show_status(ui: &AppWindow, kind: &str, text: &str) {
+    ui.set_status_kind(kind.into());
+    ui.set_status_text(text.into());
+    TRAY.with(|tray| {
+        if let Some(tray) = tray.borrow().as_ref() {
+            let _ = tray.set_icon(tray_icon::Icon::from_rgba(tray_rgba(kind), 16, 16).ok());
+            let _ = tray.set_tooltip(Some(tray_tooltip(text)));
+        }
+    });
 }
 
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
@@ -179,12 +212,11 @@ fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error:
         }
     }));
 
-    // Plain green square; no icon asset to ship.
-    let rgba = [0x2e, 0x9d, 0x4d, 0xff].repeat(16 * 16);
+    // Grey until the first check; show_status recolours it after every check.
     Ok(TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("VPN Kill Switch: protecting")
-        .with_icon(Icon::from_rgba(rgba, 16, 16)?)
+        .with_tooltip(tray_tooltip("Starting…"))
+        .with_icon(Icon::from_rgba(tray_rgba("idle"), 16, 16)?)
         .build()?)
 }
 
@@ -287,7 +319,10 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // Without a tray the window is the only way back in, so keep going but say so.
-    let _tray = build_tray(&ui).map_err(|e| ui.set_message(format!("Tray icon failed: {e}").into())).ok();
+    match build_tray(&ui) {
+        Ok(tray) => TRAY.with(|t| *t.borrow_mut() = Some(tray)),
+        Err(e) => ui.set_message(format!("Tray icon failed: {e}").into()),
+    }
 
     // Closing the window only hides it; the loop (and protection) runs until tray Quit.
     ui.show()?;
@@ -304,6 +339,22 @@ mod tests {
         assert_eq!(kind, "off");
         assert!(text.starts_with("Watcher error"), "{text}");
         assert_eq!(guarded(|| ("ok", "fine".into())), ("ok", "fine".to_string()));
+    }
+
+    #[test]
+    fn tray_colour_follows_status() {
+        assert_eq!(&tray_rgba("ok")[..4], &[0x2e, 0x9d, 0x4d, 0xff]);
+        assert_eq!(&tray_rgba("off")[..4], &[0xd9, 0x3a, 0x3a, 0xff]);
+        assert_eq!(&tray_rgba("warn")[..4], &[0xe0, 0xa0, 0x20, 0xff]);
+        assert_eq!(&tray_rgba("idle")[..4], &[0x8a, 0x8a, 0x8a, 0xff]);
+        assert_eq!(tray_rgba("ok").len(), 16 * 16 * 4);
+    }
+
+    #[test]
+    fn tray_tooltip_fits_windows_limit() {
+        assert_eq!(tray_tooltip("VPN OK (1.2.3.4)"), "VPN Kill Switch: VPN OK (1.2.3.4)");
+        let long = tray_tooltip(&"x".repeat(300));
+        assert!(long.chars().count() <= 127 && long.ends_with('…'), "{long}");
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod config;
 mod decide;
 mod dnsleak;
 mod eventlog;
+mod flags;
 mod instance;
 mod ipv6leak;
 mod kill;
@@ -727,6 +728,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                     &ui,
                     "off",
                     &format!("Cannot watch: failed to read processes ({e})"),
+                    None,
                 );
             });
             return;
@@ -738,6 +740,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
         let t = timing(&shared);
         decider.set_fail_limit(t.fail_limit);
         let mut killed_now: Option<String> = None;
+        let mut country: Option<String> = None;
         let (kind, mut text) = guarded(|| {
             let (whitelist, has_entries) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -748,6 +751,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
             };
             let looked = current_ip(Duration::from_secs(t.lookup_timeout_secs));
             let place = looked.as_ref().ok().and_then(|l| l.place.clone());
+            country = looked.as_ref().ok().and_then(|l| l.country_code.clone());
             let verdict = decider.step(&whitelist, looked.map(|l| l.ip));
             // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
             let (programs, protection) = {
@@ -814,7 +818,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
             text = format!("{text}  ·  {note}");
         }
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            show_status(&ui, kind, &text);
+            show_status(&ui, kind, &text, country.as_deref());
             for e in &events {
                 log_event(&ui, e);
             }
@@ -851,8 +855,28 @@ thread_local! {
     static TRAY: std::cell::RefCell<Option<tray_icon::TrayIcon>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Shows a status in the window and the tray. UI thread only.
-fn show_status(ui: &AppWindow, kind: &str, text: &str) {
+thread_local! {
+    /// Decoded flags, so a check every few seconds doesn't decode the PNG again.
+    static FLAGS: std::cell::RefCell<HashMap<String, slint::Image>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Shows a status in the window and the tray, with the country's flag when known. UI thread only.
+fn show_status(ui: &AppWindow, kind: &str, text: &str, flag: Option<&str>) {
+    let image = flag.and_then(|code| {
+        FLAGS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(img) = cache.get(code) {
+                return Some(img.clone());
+            }
+            let img = slint::Image::load_from_data(flags::png(code)?, Some("png")).ok()?;
+            cache.insert(code.to_string(), img.clone());
+            Some(img)
+        })
+    });
+    ui.set_has_flag(image.is_some());
+    if let Some(img) = image {
+        ui.set_status_flag(img);
+    }
     ui.set_status_kind(kind.into());
     ui.set_status_text(text.into());
     TRAY.with(|tray| {
@@ -1282,6 +1306,7 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 "Paused · checking…"
             },
+            None,
         );
     });
 

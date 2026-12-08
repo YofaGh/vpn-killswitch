@@ -162,3 +162,5 @@ Every push and pull request also runs formatting, clippy, the tests, and a relea
 ## License
 
 [Apache License 2.0](LICENSE)
+
+Country flags come from [flagcdn.com](https://flagcdn.com) (Flagpedia), public domain.

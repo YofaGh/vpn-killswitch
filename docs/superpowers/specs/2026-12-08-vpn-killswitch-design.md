@@ -21,7 +21,7 @@ and kills chosen programs when that IP isn't one of the known VPN exit IPs.
 
 ## Non-goals (for now)
 
-- Starting with Windows, notifications, a pause button.
+- Starting with Windows, notifications.
 - Firewall-level blocking. Killing processes leaves a gap of up to about 3 s
   before a leaking program dies. That's accepted for this version.
 - macOS and Linux. Windows 11 only.
@@ -77,9 +77,17 @@ and kills chosen programs when that IP isn't one of the known VPN exit IPs.
 - Match running process executable names against the list, case-insensitively,
   and kill the matches. Names are stored as typed. Adding `.exe` when it's missing
   is the builder's call.
-- **(My call)** Kill only exact name matches, not process trees. Apps like Telegram
-  run every helper under the same exe name, so name matching catches them. The
-  app runs without admin rights. A kill that fails (for example on an elevated
+- Entries match whole names by default. **Added 2026-12-08 (user request):** `*`
+  patterns (`tele*` starts with, `*gram` ends with, `*telegram*` contains), tried
+  on the name with and without `.exe`. A pattern needs at least 3 letters, and no
+  entry may match a core Windows process (explorer, svchost, csrss, ...); this is
+  checked when adding and again before every kill. Each entry has an enabled
+  switch and a "children" option that also kills its process tree (a child must
+  have started after its parent, since Windows reuses PIDs). The app never kills
+  itself. Each row shows how many processes it would kill right now.
+- A global **Protection** switch (saved, on by default): when off the app keeps
+  checking and shows "Paused · ..." in grey, but never kills.
+- The app runs without admin rights. A kill that fails (for example on an elevated
   process) is shown in the status line, not hidden.
 - If the whitelist is empty, the app doesn't kill anything. The status shows
   "Add an IP to start watching". This is my call, so an empty first run doesn't

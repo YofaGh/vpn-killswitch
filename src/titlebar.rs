@@ -1,4 +1,4 @@
-//! Blend the native Windows title bar into the app: same colour, caption text drawn in that colour.
+//! Blend the native Windows title bar into the app: same colour as the window, title in its text colour.
 //! The bar itself stays, so snapping, dragging and shortcuts keep working.
 
 /// Win32 COLORREF is 0x00BBGGRR.
@@ -12,9 +12,9 @@ pub fn is_dark(r: u8, g: u8, b: u8) -> bool {
     (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000 < 128
 }
 
-/// Paint the title bar in `bg` and hide its caption text.
+/// Paint the title bar in `bg` with the title in `fg`.
 /// Returns false if the native window doesn't exist yet (try again later).
-pub fn blend(window: &slint::Window, bg: slint::Color) -> bool {
+pub fn blend(window: &slint::Window, bg: slint::Color, fg: slint::Color) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -35,9 +35,7 @@ pub fn blend(window: &slint::Window, bg: slint::Color) -> bool {
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast());
         set(DWMWA_CAPTION_COLOR, &colour);
         set(DWMWA_BORDER_COLOR, &colour);
-        // Windows 11 ignores "don't draw caption"; text in the bar's own colour is invisible
-        // while the real title stays for the taskbar and Alt+Tab.
-        set(DWMWA_TEXT_COLOR, &colour);
+        set(DWMWA_TEXT_COLOR, &colorref(fg.red(), fg.green(), fg.blue()));
     }
     true
 }

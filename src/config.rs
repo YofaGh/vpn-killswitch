@@ -2,11 +2,63 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Config {
+    /// Off means: keep checking and showing the IP, but never kill.
+    pub protection: bool,
     pub whitelist: Vec<String>,
-    pub programs: Vec<String>,
+    pub programs: Vec<Program>,
+}
+
+// Hand-written: a derived Default would start with protection off (fail open).
+impl Default for Config {
+    fn default() -> Self {
+        Config { protection: true, whitelist: Vec::new(), programs: Vec::new() }
+    }
+}
+
+/// A name or `*` pattern to kill, e.g. `telegram.exe` or `*telegram*`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(from = "ProgramFile")]
+pub struct Program {
+    pub name: String,
+    pub enabled: bool,
+    /// Also kill everything this program started, and what those started.
+    pub children: bool,
+}
+
+impl Program {
+    pub fn new(name: impl Into<String>) -> Self {
+        Program { name: name.into(), enabled: true, children: false }
+    }
+}
+
+/// Older versions stored programs as plain strings.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProgramFile {
+    Name(String),
+    Full {
+        name: String,
+        #[serde(default = "yes")]
+        enabled: bool,
+        #[serde(default)]
+        children: bool,
+    },
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl From<ProgramFile> for Program {
+    fn from(p: ProgramFile) -> Self {
+        match p {
+            ProgramFile::Name(name) => Program::new(name),
+            ProgramFile::Full { name, enabled, children } => Program { name, enabled, children },
+        }
+    }
 }
 
 pub fn config_path() -> PathBuf {
@@ -61,8 +113,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub").join("config.json");
         let cfg = Config {
+            protection: false,
             whitelist: vec!["1.2.3.4".into()],
-            programs: vec!["telegram.exe".into()],
+            programs: vec![Program { name: "*tele*".into(), enabled: false, children: true }],
         };
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path).unwrap(), cfg);
@@ -85,6 +138,30 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(load(&path).unwrap(), Config::default());
         assert_eq!(std::fs::read(dir.path().join("config.json.bad")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn default_has_protection_on() {
+        assert!(Config::default().protection);
+    }
+
+    #[test]
+    fn old_file_loads_with_protection_and_programs_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"whitelist":["1.2.3.4"],"programs":["telegram.exe"]}"#).unwrap();
+        let cfg = load(&path).unwrap();
+        assert!(cfg.protection);
+        assert_eq!(cfg.programs, vec![Program::new("telegram.exe")]);
+        assert!(cfg.programs[0].enabled && !cfg.programs[0].children);
+    }
+
+    #[test]
+    fn program_missing_fields_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"programs":[{"name":"x.exe"}]}"#).unwrap();
+        assert_eq!(load(&path).unwrap().programs, vec![Program::new("x.exe")]);
     }
 
     #[test]

@@ -8,13 +8,14 @@ mod lookup;
 mod titlebar;
 mod proxy;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use config::Config;
+use config::{Config, Program};
 use decide::{Decider, Verdict};
 
 slint::include_modules!();
@@ -30,9 +31,44 @@ fn to_model(items: &[String]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(items.iter().map(SharedString::from).collect::<Vec<_>>()))
 }
 
+thread_local! {
+    /// Latest "N running" per (lowercase name, children), from the watcher. UI thread only.
+    static COUNTS: std::cell::RefCell<HashMap<(String, bool), usize>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn program_rows(programs: &[Program]) -> Vec<ProgramRow> {
+    COUNTS.with(|counts| {
+        let counts = counts.borrow();
+        programs
+            .iter()
+            .map(|p| ProgramRow {
+                name: p.name.as_str().into(),
+                enabled: p.enabled,
+                children: p.children,
+                running: counts.get(&(p.name.to_lowercase(), p.children)).map_or(-1, |&n| n as i32),
+            })
+            .collect()
+    })
+}
+
 fn refresh(ui: &AppWindow, cfg: &Config) {
     ui.set_whitelist(to_model(&cfg.whitelist));
-    ui.set_programs(to_model(&cfg.programs));
+    ui.set_protection(cfg.protection);
+    let rows = program_rows(&cfg.programs);
+    let current = ui.get_programs();
+    let same_list = current.row_count() == rows.len()
+        && current.iter().zip(&rows).all(|(old, new)| old.name == new.name);
+    if same_list {
+        // Update in place: replacing the model every few seconds would reset scrolling and clicks.
+        for (i, row) in rows.into_iter().enumerate() {
+            if current.row_data(i).as_ref() != Some(&row) {
+                current.set_row_data(i, row);
+            }
+        }
+    } else {
+        // Added or removed: fresh rows, so no row keeps a switch state from its old neighbour.
+        ui.set_programs(ModelRc::new(VecModel::from(rows)));
+    }
 }
 
 /// Change the config, save it, and redraw the lists.
@@ -102,6 +138,17 @@ fn guarded(check: impl FnOnce() -> (&'static str, String)) -> (&'static str, Str
     })
 }
 
+/// Status for one check. With protection off nothing is killed and the status stays grey.
+fn verdict_status(verdict: &Verdict, protection: bool) -> (&'static str, String) {
+    let (kind, text) = match verdict {
+        Verdict::Idle => ("idle", "Add an IP to start watching".to_string()),
+        Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip})")),
+        Verdict::Warn(reason) => ("warn", reason.clone()),
+        Verdict::Kill(reason) => ("off", format!("VPN OFF: {reason}")),
+    };
+    if protection { (kind, text) } else { ("idle", format!("Paused · {text}")) }
+}
+
 /// Background loop: check, decide, kill, report. Never overlaps itself.
 fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     let mut decider = Decider::default();
@@ -118,22 +165,32 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     let mut last_kill: Option<String> = None;
     loop {
         let (kind, mut text) = guarded(|| {
-            let (whitelist, programs) = {
+            let whitelist = decide::parse_whitelist(&shared.lock().unwrap_or_else(|p| p.into_inner()).whitelist);
+            let verdict = decider.step(&whitelist, lookup::public_ip(proxy::system_proxy().as_deref()));
+            // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
+            let (programs, protection) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
-                (decide::parse_whitelist(&c.whitelist), c.programs.clone())
+                (c.programs.clone(), c.protection)
             };
-            match decider.step(&whitelist, lookup::public_ip(proxy::system_proxy().as_deref())) {
-                Verdict::Idle => ("idle", "Add an IP to start watching".to_string()),
-                Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip})")),
-                Verdict::Warn(reason) => ("warn", reason),
-                Verdict::Kill(reason) => {
-                    let report = kill::kill_matching(&mut sys, &programs);
-                    if let Some(note) = kill_note(&report, &now_hms()) {
-                        last_kill = Some(note);
-                    }
-                    ("off", format!("VPN OFF: {reason}"))
+            let procs = kill::snapshot(&mut sys);
+            if protection && matches!(verdict, Verdict::Kill(_)) {
+                let report = kill::kill_matching(&sys, &procs, &programs);
+                if let Some(note) = kill_note(&report, &now_hms()) {
+                    last_kill = Some(note);
                 }
             }
+            let me = std::process::id();
+            let counts: HashMap<(String, bool), usize> = programs
+                .iter()
+                .map(|p| ((p.name.to_lowercase(), p.children), kill::targets(&procs, p, me).len()))
+                .collect();
+            let shared = shared.clone();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                COUNTS.with(|c| *c.borrow_mut() = counts);
+                let cfg = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                refresh(&ui, &cfg);
+            });
+            verdict_status(&verdict, protection)
         });
         if let Some(note) = &last_kill {
             text = format!("{text}  ·  {note}");
@@ -191,7 +248,7 @@ fn show_window(ui: &AppWindow) {
 fn blend_titlebar_soon(ui: &AppWindow) {
     fn attempt(weak: slint::Weak<AppWindow>, tries_left: u32) {
         let Some(ui) = weak.upgrade() else { return };
-        if !titlebar::blend(ui.window(), ui.get_background_color()) && tries_left > 0 {
+        if !titlebar::blend(ui.window(), ui.get_background_color(), ui.get_text_color()) && tries_left > 0 {
             slint::Timer::single_shot(Duration::from_millis(50), move || attempt(weak, tries_left - 1));
         }
     }
@@ -303,15 +360,46 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_add_program(move |text| {
         let ui = w.unwrap();
         let name = text.trim().to_string();
-        if name.is_empty() {
+        if let Err(why) = kill::validate(&name) {
+            ui.set_message(why.into());
             return;
         }
+        ui.set_message(SharedString::new());
         update(&ui, &s, |c| {
-            if !c.programs.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
-                c.programs.push(name);
+            if !c.programs.iter().any(|p| p.name.to_lowercase() == name.to_lowercase()) {
+                c.programs.push(Program::new(name));
             }
         });
         ui.set_program_draft(SharedString::new());
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_program_enabled(move |i, on| {
+        update(&w.unwrap(), &s, |c| {
+            if let Some(p) = c.programs.get_mut(i as usize) {
+                p.enabled = on;
+            }
+        })
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_program_children(move |i, on| {
+        update(&w.unwrap(), &s, |c| {
+            if let Some(p) = c.programs.get_mut(i as usize) {
+                p.children = on;
+            }
+        })
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_protection(move |on| {
+        let ui = w.unwrap();
+        update(&ui, &s, |c| c.protection = on);
+        // The next check (a few seconds) brings the full status.
+        show_status(&ui, "idle", if on { "Protection on · checking…" } else { "Paused · checking…" });
     });
 
     let s = shared.clone();
@@ -359,6 +447,18 @@ mod tests {
         assert_eq!(kind, "off");
         assert!(text.starts_with("Watcher error"), "{text}");
         assert_eq!(guarded(|| ("ok", "fine".into())), ("ok", "fine".to_string()));
+    }
+
+    #[test]
+    fn paused_never_red_and_says_so() {
+        let kill = Verdict::Kill("IP 1.1.1.1 not in whitelist".into());
+        assert_eq!(verdict_status(&kill, true).0, "off");
+        let (kind, text) = verdict_status(&kill, false);
+        assert_eq!(kind, "idle");
+        assert_eq!(text, "Paused · VPN OFF: IP 1.1.1.1 not in whitelist");
+        let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
+        assert_eq!(verdict_status(&ok, false), ("idle", "Paused · VPN OK (1.2.3.4)".to_string()));
+        assert_eq!(verdict_status(&ok, true), ("ok", "VPN OK (1.2.3.4)".to_string()));
     }
 
     #[test]

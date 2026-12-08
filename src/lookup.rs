@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 const IPLEAK: &str = "https://ipleak.net/json/";
-const IPIFY: &str = "https://api.ipify.org";
+const IPIFY: &str = "https://api64.ipify.org";
 
 /// `ip` field of the ipleak.net/json/ response.
 pub fn parse_ipleak(body: &str) -> Option<IpAddr> {
@@ -64,6 +64,12 @@ mod tests {
     fn ipify_empty() {
         assert_eq!(parse_ipify(""), None);
     }
+    #[test]
+    fn fallback_is_dual_stack() {
+        // api.ipify.org is IPv4-only; a v4 answer when ipleak gives v6 would kill instantly.
+        assert_eq!(IPIFY, "https://api64.ipify.org");
+    }
+
     #[test]
     fn socks_proxy_fails_instead_of_panicking() {
         // Nothing listens on port 1: must be a plain Err, never a panic.

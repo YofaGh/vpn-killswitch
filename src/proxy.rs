@@ -5,8 +5,16 @@ pub fn parse_proxy_server(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
+    // Some tools write the scheme themselves; don't add a second one.
+    let with_scheme = |v: &str, scheme: &str| {
+        if v.contains("://") {
+            v.to_string()
+        } else {
+            format!("{scheme}://{v}")
+        }
+    };
     if !raw.contains('=') {
-        return Some(format!("http://{raw}"));
+        return Some(with_scheme(raw, "http"));
     }
     let entry = |key: &str| {
         raw.split(';').find_map(|part| {
@@ -17,8 +25,8 @@ pub fn parse_proxy_server(raw: &str) -> Option<String> {
     };
     entry("https")
         .or_else(|| entry("http"))
-        .map(|v| format!("http://{v}"))
-        .or_else(|| entry("socks").map(|v| format!("socks5://{v}")))
+        .map(|v| with_scheme(&v, "http"))
+        .or_else(|| entry("socks").map(|v| with_scheme(&v, "socks5")))
 }
 
 /// The system proxy URL if Windows has one enabled, else `None` (go direct).
@@ -63,6 +71,17 @@ mod tests {
         assert_eq!(
             p("socks=127.0.0.1:10808").as_deref(),
             Some("socks5://127.0.0.1:10808")
+        );
+    }
+    #[test]
+    fn parse_keeps_existing_scheme() {
+        assert_eq!(
+            p("http://127.0.0.1:10809").as_deref(),
+            Some("http://127.0.0.1:10809")
+        );
+        assert_eq!(
+            p("https=socks5://127.0.0.1:2").as_deref(),
+            Some("socks5://127.0.0.1:2")
         );
     }
     #[test]

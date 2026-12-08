@@ -21,6 +21,9 @@ export component AppWindow inherits Window {
     in property <[string]> whitelist;
     in property <[ProgramRow]> programs;
     in-out property <bool> protection: true;
+    in-out property <bool> pinned: false;
+    in-out property <string> theme: "system"; // system | light | dark
+    always-on-top: pinned;
     in property <string> status-text: "Starting…";
     in property <string> status-kind: "idle"; // ok | off | idle | warn
     in property <string> message;
@@ -37,6 +40,13 @@ export component AppWindow inherits Window {
     callback add-program(string);
     callback remove-program(int);
     callback set-protection(bool);
+    callback set-pinned(bool);
+    callback set-theme(string);
+
+    // Rust calls this after setting `theme` from the saved settings.
+    public function apply-theme() {
+        Palette.color-scheme = theme == "light" ? ColorScheme.light : theme == "dark" ? ColorScheme.dark : ColorScheme.unknown;
+    }
     callback set-program-enabled(int, bool);
     callback set-program-children(int, bool);
 
@@ -56,6 +66,26 @@ export component AppWindow inherits Window {
                 vertical-alignment: center;
                 wrap: word-wrap;
                 horizontal-stretch: 1;
+            }
+            Button {
+                icon: @image-url("pin.svg");
+                colorize-icon: true;
+                text: pinned ? "Pinned" : "Pin";
+                checkable: true;
+                checked <=> root.pinned;
+                accessible-label: "Keep the window on top of other windows";
+                clicked => { set-pinned(self.checked); }
+            }
+            Button {
+                icon: @image-url("theme.svg");
+                colorize-icon: true;
+                text: theme == "light" ? "Light" : theme == "dark" ? "Dark" : "Auto";
+                accessible-label: "Theme: auto, light or dark";
+                clicked => {
+                    theme = theme == "system" ? "light" : theme == "light" ? "dark" : "system";
+                    apply-theme();
+                    set-theme(theme);
+                }
             }
             Switch {
                 text: "Protection";

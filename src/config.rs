@@ -9,6 +9,10 @@ pub struct Config {
     pub protection: bool,
     pub whitelist: Vec<String>,
     pub programs: Vec<Program>,
+    /// Window stays above all other windows.
+    pub pinned: bool,
+    /// "system", "light" or "dark".
+    pub theme: String,
 }
 
 // Hand-written: a derived Default would start with protection off (fail open).
@@ -18,6 +22,8 @@ impl Default for Config {
             protection: true,
             whitelist: Vec::new(),
             programs: Vec::new(),
+            pinned: false,
+            theme: "system".into(),
         }
     }
 }
@@ -142,6 +148,8 @@ mod tests {
                 enabled: false,
                 children: true,
             }],
+            pinned: true,
+            theme: "light".into(),
         };
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path).unwrap(), cfg);
@@ -175,7 +183,9 @@ mod tests {
 
     #[test]
     fn default_has_protection_on() {
-        assert!(Config::default().protection);
+        let cfg = Config::default();
+        assert!(cfg.protection && !cfg.pinned);
+        assert_eq!(cfg.theme, "system");
     }
 
     #[test]
@@ -189,6 +199,7 @@ mod tests {
         .unwrap();
         let cfg = load(&path).unwrap();
         assert!(cfg.protection);
+        assert_eq!((cfg.pinned, cfg.theme.as_str()), (false, "system"));
         assert_eq!(cfg.programs, vec![Program::new("telegram.exe")]);
         assert!(cfg.programs[0].enabled && !cfg.programs[0].children);
     }

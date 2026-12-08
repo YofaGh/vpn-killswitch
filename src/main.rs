@@ -139,13 +139,24 @@ fn lookup_then(
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let result =
-            std::panic::catch_unwind(|| lookup::public_ip(proxy::system_proxy().as_deref()))
-                .unwrap_or_else(|_| Err("internal error".into()));
+            std::panic::catch_unwind(current_ip).unwrap_or_else(|_| Err("internal error".into()));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_message(SharedString::new());
             then(ui, result);
         });
     });
+}
+
+fn current_ip() -> Result<IpAddr, String> {
+    // Debug builds only: README screenshots show a documentation IP, not the real one.
+    #[cfg(debug_assertions)]
+    if let Some(ip) = std::env::var("VKS_DEMO_IP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Ok(ip);
+    }
+    lookup::public_ip(proxy::system_proxy().as_deref())
 }
 
 fn now_hms() -> String {
@@ -181,6 +192,11 @@ fn guarded(check: impl FnOnce() -> (&'static str, String)) -> (&'static str, Str
             .unwrap_or_default();
         ("off", format!("Watcher error, retrying: {why}"))
     })
+}
+
+/// The one gate in front of every kill.
+fn should_kill(verdict: &Verdict, protection: bool) -> bool {
+    protection && matches!(verdict, Verdict::Kill(_))
 }
 
 /// Status for one check. With protection off nothing is killed and the status stays grey.
@@ -223,17 +239,14 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
             let whitelist = decide::parse_whitelist(
                 &shared.lock().unwrap_or_else(|p| p.into_inner()).whitelist,
             );
-            let verdict = decider.step(
-                &whitelist,
-                lookup::public_ip(proxy::system_proxy().as_deref()),
-            );
+            let verdict = decider.step(&whitelist, current_ip());
             // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
             let (programs, protection) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
                 (c.programs.clone(), c.protection)
             };
             let mut procs = kill::snapshot(&mut sys);
-            if protection && matches!(verdict, Verdict::Kill(_)) {
+            if should_kill(&verdict, protection) {
                 let report = kill::kill_matching(&sys, &procs, &programs);
                 if let Some(note) = kill_note(&report, &now_hms()) {
                     last_kill = Some(note);
@@ -406,6 +419,9 @@ fn main() -> Result<(), slint::PlatformError> {
         Config::default()
     });
     refresh(&ui, &cfg);
+    ui.set_pinned(cfg.pinned);
+    ui.set_theme(cfg.theme.as_str().into());
+    ui.invoke_apply_theme();
     let shared: Shared = Arc::new(Mutex::new(cfg));
 
     let s = shared.clone();
@@ -566,6 +582,22 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_pinned(move |on| {
+        let ui = w.unwrap();
+        update(&ui, &s, |c| c.pinned = on);
+        log_event(&ui, if on { "Pinned on top" } else { "Unpinned" });
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_set_theme(move |theme| {
+        let ui = w.unwrap();
+        update(&ui, &s, |c| c.theme = theme.to_string());
+        blend_titlebar_soon(&ui); // the bar must follow the new background
+    });
+
     let weak = ui.as_weak();
     std::thread::spawn(move || watch(weak, shared));
 
@@ -604,6 +636,16 @@ mod tests {
             guarded(|| ("ok", "fine".into())),
             ("ok", "fine".to_string())
         );
+    }
+
+    #[test]
+    fn kills_only_when_protected_and_vpn_off() {
+        let off = Verdict::Kill("x".into());
+        assert!(should_kill(&off, true));
+        assert!(!should_kill(&off, false));
+        assert!(!should_kill(&Verdict::Ok("1.2.3.4".parse().unwrap()), true));
+        assert!(!should_kill(&Verdict::Warn("x".into()), true));
+        assert!(!should_kill(&Verdict::Idle, true));
     }
 
     #[test]

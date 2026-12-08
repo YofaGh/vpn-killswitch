@@ -33,7 +33,7 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Protection switch** to pause killing while still watching, plus an on/off switch per program.
 - **Log** of kills, VPN drops and reconnects, and your changes.
 - **Pin on top**, a **settings page** with light, dark or auto theme, and a compact custom title bar.
-- **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No admin rights needed to run it (an MSI installer is optional), and no telemetry. The network calls are the IP checks and a daily update check to GitHub, which you can turn off.
+- **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No admin rights needed to run it (an MSI installer is optional), and no telemetry. The network calls are the IP checks and a daily update check and download from GitHub, which you can turn off.
 
 ## Install
 

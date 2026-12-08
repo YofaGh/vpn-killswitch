@@ -291,8 +291,8 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Wakes the update thread; `true` = a manual check from the button.
 static UPDATE_WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> = std::sync::OnceLock::new();
-/// A downloaded, verified update waiting for Install now.
-static READY: Mutex<Option<(update::Kind, PathBuf)>> = Mutex::new(None);
+/// A downloaded, verified update waiting for Install now, with its expected SHA-256.
+static READY: Mutex<Option<(update::Kind, PathBuf, String)>> = Mutex::new(None);
 
 /// Program Files folders (Windows), without empty values or trailing slashes.
 fn program_files() -> Vec<PathBuf> {
@@ -331,6 +331,7 @@ fn update_run(
         Err(e) => return UpdateOutcome::Failed(e),
     };
     if !update::is_newer(&release.tag, VERSION) {
+        update::clear_downloads();
         return UpdateOutcome::Done("Up to date".into());
     }
     let v = release
@@ -344,6 +345,11 @@ fn update_run(
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_update_notice_only(notice);
                 ui.set_update_version(v.into());
+                // The banner is on the main page, under the Settings overlay.
+                ui.set_settings_open(false);
+                if !notice {
+                    show_window(&ui); // it may be hidden in the tray
+                }
             });
         }
     };
@@ -359,9 +365,9 @@ fn update_run(
     log(format!("Update v{v} found, downloading"));
     status(format!("Downloading v{v}…"));
     match update::fetch(&release, asset) {
-        Ok(path) => {
+        Ok((path, hash)) => {
             log(format!("Update v{v} ready"));
-            *READY.lock().unwrap_or_else(|p| p.into_inner()) = Some((kind, path));
+            *READY.lock().unwrap_or_else(|p| p.into_inner()) = Some((kind, path, hash));
             banner(false);
             UpdateOutcome::Done(format!("Version {v} is ready"))
         }
@@ -455,9 +461,18 @@ fn install_update(ui: &AppWindow) {
     let version = ui.get_update_version();
     ui.set_update_version(SharedString::new()); // no second click while this runs
     let ready = READY.lock().unwrap_or_else(|p| p.into_inner()).take();
-    let Some((kind, new)) = ready else { return };
-    let result = std::env::current_exe()
-        .map_err(|e| e.to_string())
+    let Some((kind, new, hash)) = ready else {
+        return;
+    };
+    // It may have sat in the user-writable update folder for days: check it again.
+    let result = if update::verify(&new, &hash) {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(&new);
+        Err("the download changed since it was checked".to_string())
+    };
+    let result = result
+        .and_then(|()| std::env::current_exe().map_err(|e| e.to_string()))
         .and_then(|exe| match kind {
             update::Kind::Replace => update::restart_into(&exe, &new),
             update::Kind::Msi => run_msi(&new, &exe),
@@ -868,8 +883,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let later = args.iter().any(|a| a == "--update-later");
     let mut claimed = instance::claim();
     if updated {
-        // The old copy is still quitting and holds the name: retry for up to 10 s.
-        for _ in 0..50 {
+        // The old copy is still quitting and holds the name: retry for up to 30 s.
+        for _ in 0..150 {
             if matches!(claimed, instance::Instance::First(_)) {
                 break;
             }

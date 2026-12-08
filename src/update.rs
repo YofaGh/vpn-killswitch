@@ -137,8 +137,13 @@ pub fn replace_exe(exe: &Path, new: &Path) -> std::io::Result<()> {
         return Err(e);
     }
     if let Err(e) = std::fs::rename(&staged, exe) {
-        let _ = std::fs::rename(&old, exe);
         let _ = std::fs::remove_file(&staged);
+        if let Err(u) = std::fs::rename(&old, exe) {
+            return Err(std::io::Error::other(format!(
+                "{e}; restoring the old version also failed: {u}; it is now at {}",
+                old.display()
+            )));
+        }
         return Err(e);
     }
     Ok(())
@@ -168,7 +173,8 @@ const API_URL: &str = "https://api.github.com/repos/YofaGh/vpn-killswitch/releas
 const RELEASES_URL: &str = "https://github.com/YofaGh/vpn-killswitch/releases/latest";
 
 /// Agent routed explicitly through the system proxy (a broken proxy URL is an Err, never a
-/// silent direct connection). `global` is the whole-request timeout; downloads pass None.
+/// silent direct connection). `global` is the whole-request timeout; downloads pass None
+/// and are bounded by a 60 s stall limit per read instead.
 fn agent(global: Option<Duration>) -> Result<ureq::Agent, String> {
     let proxy = match crate::proxy::system_proxy() {
         Some(url) => Some(ureq::Proxy::new(&url).map_err(|e| format!("bad proxy {url}: {e}"))?),
@@ -178,7 +184,8 @@ fn agent(global: Option<Duration>) -> Result<ureq::Agent, String> {
         .timeout_global(global)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(15 * 60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(Duration::from_secs(3 * 60 * 60)))
         .proxy(proxy)
         .build()
         .into())
@@ -212,9 +219,24 @@ pub fn update_dir() -> PathBuf {
         .join("update")
 }
 
+/// Delete everything inside `update_dir()`, ignoring errors.
+pub fn clear_downloads() {
+    if let Ok(entries) = std::fs::read_dir(update_dir()) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(p)
+            } else {
+                std::fs::remove_file(p)
+            };
+        }
+    }
+}
+
 /// Download `asset` of `release` into `update_dir()/<tag>/`, checked against the release's
-/// `.sha256`. A copy that is already there and verifies is reused.
-pub fn fetch(release: &Release, asset: &str) -> Result<PathBuf, String> {
+/// `.sha256`. A copy that is already there and verifies is reused. Returns the file and
+/// its expected hash, to check again right before installing.
+pub fn fetch(release: &Release, asset: &str) -> Result<(PathBuf, String), String> {
     let dir = update_dir();
     // The tag names a folder: refuse anything that could climb out of the update dir.
     if release.tag.is_empty() || release.tag.contains(['/', '\\']) || release.tag.contains("..") {
@@ -251,7 +273,7 @@ pub fn fetch(release: &Release, asset: &str) -> Result<PathBuf, String> {
     let folder = dir.join(&release.tag);
     let target = folder.join(asset);
     if verify(&target, &want) {
-        return Ok(target);
+        return Ok((target, want));
     }
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let part = folder.join(format!("{asset}.part"));
@@ -270,10 +292,11 @@ pub fn fetch(release: &Release, asset: &str) -> Result<PathBuf, String> {
     }
     if !verify(&part, &want) {
         let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&target); // an older copy that no longer matches
         return Err("checksum mismatch".into());
     }
     std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
-    Ok(target)
+    Ok((target, want))
 }
 
 /// Swap `new` in as `exe` and start it with `--updated`; puts the old one back if it
@@ -295,7 +318,7 @@ pub fn restart_into(exe: &Path, new: &Path) -> Result<(), String> {
 fn msi_cmdline(msi: &Path, exe: &Path) -> String {
     let (msi, exe) = (msi.display(), exe.display());
     format!(
-        r#"/c (msiexec /i "{msi}" /passive && start "" "{exe}") || start "" "{exe}" --update-later"#
+        r#"/c (start "" /wait msiexec /i "{msi}" /passive /norestart && start "" "{exe}") || start "" "{exe}" --update-later"#
     )
 }
 
@@ -336,7 +359,7 @@ mod tests {
     fn msi_cmdline_exact() {
         assert_eq!(
             msi_cmdline(Path::new(r"C:\u\a.msi"), Path::new(r"C:\p\App.exe")),
-            r#"/c (msiexec /i "C:\u\a.msi" /passive && start "" "C:\p\App.exe") || start "" "C:\p\App.exe" --update-later"#
+            r#"/c (start "" /wait msiexec /i "C:\u\a.msi" /passive /norestart && start "" "C:\p\App.exe") || start "" "C:\p\App.exe" --update-later"#
         );
     }
 

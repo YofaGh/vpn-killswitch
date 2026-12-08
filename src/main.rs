@@ -1316,6 +1316,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let w = ui.as_weak();
     ui.on_later_update(move || w.unwrap().set_update_version(SharedString::new()));
     ui.on_open_releases(update::open_releases_page);
+    ui.on_open_github(|| update::open_url(env!("CARGO_PKG_REPOSITORY")));
+    let w = ui.as_weak();
+    ui.on_copy_log(move || {
+        let text = LOG.with(|log| {
+            log.borrow()
+                .lines()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        w.unwrap().invoke_copy_text(text.into());
+    });
     let w = ui.as_weak();
     ui.on_install_update(move || install_update(&w.unwrap()));
 

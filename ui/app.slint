@@ -25,6 +25,7 @@ global Icons {
     out property <string> back: "\u{E72B}";
     out property <string> add: "\u{E710}";
     out property <string> remove: "\u{E711}";
+    out property <string> copy: "\u{E8C8}";
 }
 
 global Ink {
@@ -236,10 +237,25 @@ export component AppWindow inherits Window {
     callback later-update();
     callback open-releases();
     callback kill-all-exit();
+    callback open-github();
+    callback copy-log();
 
     // Rust calls this after setting `theme` from the saved settings.
     public function apply-theme() {
         Palette.color-scheme = theme == "light" ? ColorScheme.light : theme == "dark" ? ColorScheme.dark : ColorScheme.unknown;
+    }
+
+    // The window has no clipboard API of its own, so copy goes through a hidden text field.
+    public function copy-text(t: string) {
+        clip.text = t;
+        clip.select-all();
+        clip.copy();
+    }
+    clip := TextInput {
+        width: 0;
+        height: 0;
+        opacity: 0;
+        read-only: true;
     }
 
     property <color> status-color: status-kind == "ok" ? #2e9d4d : status-kind == "off" ? #d93a3a : status-kind == "warn" ? #d99a1c : #8a8a8a;
@@ -523,7 +539,19 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 spacing: 8px;
                 vertical-stretch: 0;
-                SectionLabel { text: "Log"; }
+                HorizontalLayout {
+                    SectionLabel {
+                        text: "Log";
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        glyph: Icons.copy;
+                        label: "Copy log";
+                        size: 24px;
+                        clicked => { copy-log(); }
+                    }
+                }
                 Rectangle {
                     height: 76px;
                     border-radius: 8px;
@@ -617,6 +645,11 @@ export component AppWindow inherits Window {
                         TextButton {
                             text: "Check for updates";
                             clicked => { check-update(); }
+                        }
+                        TextButton {
+                            text: "GitHub";
+                            accessible-label: "Open the GitHub page";
+                            clicked => { open-github(); }
                         }
                         Text {
                             text: update-status;

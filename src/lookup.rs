@@ -65,6 +65,12 @@ mod tests {
         assert_eq!(parse_ipify(""), None);
     }
     #[test]
+    fn socks_proxy_fails_instead_of_panicking() {
+        // Nothing listens on port 1: must be a plain Err, never a panic.
+        assert!(public_ip(Some("socks5://127.0.0.1:1")).is_err());
+    }
+
+    #[test]
     #[ignore]
     fn live_lookup() {
         let proxy = crate::proxy::system_proxy();

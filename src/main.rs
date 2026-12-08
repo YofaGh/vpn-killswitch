@@ -57,7 +57,8 @@ fn lookup_then(ui: &AppWindow, then: impl FnOnce(AppWindow, Result<IpAddr, Strin
     ui.set_message("Checking your current IP…".into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result = lookup::public_ip(proxy::system_proxy().as_deref());
+        let result = std::panic::catch_unwind(|| lookup::public_ip(proxy::system_proxy().as_deref()))
+            .unwrap_or_else(|_| Err("internal error".into()));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_message(SharedString::new());
             then(ui, result);
@@ -83,6 +84,18 @@ fn kill_note(report: &kill::KillReport, time: &str) -> Option<String> {
     (!parts.is_empty()).then(|| format!("last kill {time}: {}", parts.join("; ")))
 }
 
+/// Runs one check; a panic becomes a red status instead of a dead watcher.
+fn guarded(check: impl FnOnce() -> (&'static str, String)) -> (&'static str, String) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or_else(|panic| {
+        let why = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        ("off", format!("Watcher error, retrying: {why}"))
+    })
+}
+
 /// Background loop: check, decide, kill, report. Never overlaps itself.
 fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     let mut decider = Decider::default();
@@ -99,23 +112,24 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     };
     let mut last_kill: Option<String> = None;
     loop {
-        let (whitelist, programs) = {
-            let c = shared.lock().unwrap();
-            (decide::parse_whitelist(&c.whitelist), c.programs.clone())
-        };
-        let verdict = decider.step(&whitelist, lookup::public_ip(proxy::system_proxy().as_deref()));
-        let (kind, mut text) = match verdict {
-            Verdict::Idle => ("idle", "Add an IP to start watching".to_string()),
-            Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip})")),
-            Verdict::Warn(reason) => ("warn", reason),
-            Verdict::Kill(reason) => {
-                let report = kill::kill_matching(&mut sys, &programs);
-                if let Some(note) = kill_note(&report, &now_hms()) {
-                    last_kill = Some(note);
+        let (kind, mut text) = guarded(|| {
+            let (whitelist, programs) = {
+                let c = shared.lock().unwrap_or_else(|p| p.into_inner());
+                (decide::parse_whitelist(&c.whitelist), c.programs.clone())
+            };
+            match decider.step(&whitelist, lookup::public_ip(proxy::system_proxy().as_deref())) {
+                Verdict::Idle => ("idle", "Add an IP to start watching".to_string()),
+                Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip})")),
+                Verdict::Warn(reason) => ("warn", reason),
+                Verdict::Kill(reason) => {
+                    let report = kill::kill_matching(&mut sys, &programs);
+                    if let Some(note) = kill_note(&report, &now_hms()) {
+                        last_kill = Some(note);
+                    }
+                    ("off", format!("VPN OFF: {reason}"))
                 }
-                ("off", format!("VPN OFF: {reason}"))
             }
-        };
+        });
         if let Some(note) = &last_kill {
             text = format!("{text}  ·  {note}");
         }
@@ -273,6 +287,14 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panicking_check_turns_red() {
+        let (kind, text) = guarded(|| panic!("boom"));
+        assert_eq!(kind, "off");
+        assert!(text.starts_with("Watcher error"), "{text}");
+        assert_eq!(guarded(|| ("ok", "fine".into())), ("ok", "fine".to_string()));
+    }
 
     #[test]
     fn kill_note_formats() {

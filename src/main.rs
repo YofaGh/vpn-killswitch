@@ -158,6 +158,45 @@ fn update(ui: &AppWindow, shared: &Shared, change: impl FnOnce(&mut Config)) {
     refresh(ui, &cfg);
 }
 
+/// Set one timing value (clamped) from the Settings page. Returns the log line if it changed.
+fn apply_timing(t: &mut config::Timing, key: &str, value: i32) -> Option<String> {
+    let v = value.max(0) as u64;
+    let mut next = t.clone();
+    let line = match key {
+        "check" => {
+            next.check_secs = v;
+            next = next.clamped();
+            format!("Check IP every {} s", next.check_secs)
+        }
+        "lookup-timeout" => {
+            next.lookup_timeout_secs = v;
+            next = next.clamped();
+            format!("IP lookup timeout {} s", next.lookup_timeout_secs)
+        }
+        "fail-limit" => {
+            next.fail_limit = v.min(u32::MAX as u64) as u32;
+            next = next.clamped();
+            format!("Kill after {} failed checks", next.fail_limit)
+        }
+        "leak" => {
+            next.leak_secs = v;
+            next = next.clamped();
+            format!("Leak checks every {} s", next.leak_secs)
+        }
+        "leak-timeout" => {
+            next.leak_timeout_secs = v;
+            next = next.clamped();
+            format!("Leak check timeout {} s", next.leak_timeout_secs)
+        }
+        _ => return None,
+    };
+    if next == *t {
+        return None;
+    }
+    *t = next;
+    Some(line)
+}
+
 /// Is `ip` listed, switched on or off?
 fn whitelist_has(entries: &[config::WhitelistEntry], ip: IpAddr) -> bool {
     entries.iter().any(|e| e.ip.trim().parse() == Ok(ip))
@@ -1467,6 +1506,26 @@ mod tests {
             kill_all_failure(&bad).as_deref(),
             Some("Could not kill b.exe, so the app stays open")
         );
+    }
+
+    #[test]
+    fn apply_timing_clamps_and_logs() {
+        let mut t = config::Timing::default();
+        assert_eq!(
+            apply_timing(&mut t, "check", 5).as_deref(),
+            Some("Check IP every 5 s")
+        );
+        assert_eq!(apply_timing(&mut t, "check", 5), None); // unchanged
+        assert_eq!(
+            apply_timing(&mut t, "fail-limit", 9).as_deref(),
+            Some("Kill after 5 failed checks")
+        );
+        assert_eq!(
+            apply_timing(&mut t, "leak", 1).as_deref(),
+            Some("Leak checks every 10 s")
+        );
+        assert_eq!(apply_timing(&mut t, "nope", 1), None);
+        assert_eq!((t.check_secs, t.fail_limit, t.leak_secs), (5, 5, 10));
     }
 
     #[test]

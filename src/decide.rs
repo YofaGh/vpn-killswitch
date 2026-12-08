@@ -21,12 +21,23 @@ pub enum Verdict {
     Warn(String),
 }
 
-#[derive(Default)]
 pub struct Decider {
     fails: u32,
+    limit: u32,
+}
+
+// Hand-written: a derived Default would kill on 0 failures.
+impl Default for Decider {
+    fn default() -> Self {
+        Decider { fails: 0, limit: 2 }
+    }
 }
 
 impl Decider {
+    pub fn set_fail_limit(&mut self, n: u32) {
+        self.limit = n.max(1);
+    }
+
     pub fn step(&mut self, whitelist: &[IpAddr], lookup: Result<IpAddr, String>) -> Verdict {
         if whitelist.is_empty() {
             self.fails = 0;
@@ -41,10 +52,10 @@ impl Decider {
                     Verdict::Kill(format!("IP {ip} not in whitelist"))
                 }
             }
-            // One blip only warns; the 2nd failure in a row kills (fail closed).
+            // Blips below the limit only warn; reaching it kills (fail closed).
             Err(e) => {
                 self.fails += 1;
-                if self.fails >= 2 {
+                if self.fails >= self.limit {
                     Verdict::Kill(format!("IP lookup failed: {e}"))
                 } else {
                     Verdict::Warn(format!("IP lookup failed, retrying: {e}"))
@@ -149,6 +160,24 @@ mod tests {
             d.step(&wl, err()),
             Verdict::Kill("IP lookup failed: timeout".into())
         );
+    }
+    #[test]
+    fn fail_limit_one_kills_at_once() {
+        let mut d = Decider::default();
+        d.set_fail_limit(1);
+        assert_eq!(
+            d.step(&[ip("1.2.3.4")], err()),
+            Verdict::Kill("IP lookup failed: timeout".into())
+        );
+    }
+    #[test]
+    fn fail_limit_three_warns_twice() {
+        let wl = [ip("1.2.3.4")];
+        let mut d = Decider::default();
+        d.set_fail_limit(3);
+        assert!(matches!(d.step(&wl, err()), Verdict::Warn(_)));
+        assert!(matches!(d.step(&wl, err()), Verdict::Warn(_)));
+        assert!(matches!(d.step(&wl, err()), Verdict::Kill(_)));
     }
     #[test]
     fn success_resets_failures() {

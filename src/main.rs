@@ -141,6 +141,44 @@ fn refresh(ui: &AppWindow, cfg: &Config) {
 }
 
 /// Wake whichever loop a timing key belongs to, so the new value counts now.
+/// Timing edits waiting to be saved: the last value per setting, in the order first touched.
+#[derive(Default)]
+struct TimingEdits(Vec<(String, i32)>);
+
+impl TimingEdits {
+    fn push(&mut self, key: &str, value: i32) {
+        match self.0.iter_mut().find(|(k, _)| k == key) {
+            Some(edit) => edit.1 = value,
+            None => self.0.push((key.to_string(), value)),
+        }
+    }
+    fn take(&mut self) -> Vec<(String, i32)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+thread_local! {
+    /// Clicks on a timing stepper are saved, logged and acted on once the user pauses.
+    static TIMING_EDITS: std::cell::RefCell<TimingEdits> = std::cell::RefCell::new(TimingEdits::default());
+    static TIMING_TIMER: slint::Timer = slint::Timer::default();
+}
+
+/// Keeps the last known place while ipleak.net is down and ipify reports the same IP,
+/// so the status (and the log) doesn't flip between "with place" and "without".
+fn fill_location(last: &mut Option<lookup::Located>, now: lookup::Located) -> lookup::Located {
+    if now.place.is_some() {
+        *last = Some(now.clone());
+        return now;
+    }
+    match last {
+        Some(known) if known.ip == now.ip => known.clone(),
+        _ => {
+            *last = None;
+            now
+        }
+    }
+}
+
 fn wake_for_timing(key: &str) {
     if key.starts_with("leak") {
         wake_dns();
@@ -736,6 +774,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
     };
     let mut last_kill: Option<String> = None;
     let mut last_status: Option<(&'static str, String)> = None;
+    let mut last_location: Option<lookup::Located> = None;
     loop {
         let t = timing(&shared);
         decider.set_fail_limit(t.fail_limit);
@@ -749,7 +788,8 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                     !c.whitelist.is_empty(),
                 )
             };
-            let looked = current_ip(Duration::from_secs(t.lookup_timeout_secs));
+            let looked = current_ip(Duration::from_secs(t.lookup_timeout_secs))
+                .map(|l| fill_location(&mut last_location, l));
             let place = looked.as_ref().ok().and_then(|l| l.place.clone());
             country = looked.as_ref().ok().and_then(|l| l.country_code.clone());
             let verdict = decider.step(&whitelist, looked.map(|l| l.ip));
@@ -1174,19 +1214,34 @@ fn main() -> Result<(), slint::PlatformError> {
     let s = shared.clone();
     let w = ui.as_weak();
     ui.on_set_timing(move |key, value| {
-        let ui = w.unwrap();
-        let mut line = None;
-        update(&ui, &s, |c| line = apply_timing(&mut c.timing, &key, value));
-        if let Some(line) = line {
-            log_event(&ui, &line);
-            wake_for_timing(&key);
-        }
+        TIMING_EDITS.with(|e| e.borrow_mut().push(&key, value));
+        let (s, w) = (s.clone(), w.clone());
+        TIMING_TIMER.with(|t| {
+            t.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(700),
+                move || {
+                    let Some(ui) = w.upgrade() else { return };
+                    for (key, value) in TIMING_EDITS.with(|e| e.borrow_mut().take()) {
+                        let mut line = None;
+                        update(&ui, &s, |c| line = apply_timing(&mut c.timing, &key, value));
+                        if let Some(line) = line {
+                            log_event(&ui, &line);
+                            wake_for_timing(&key);
+                        }
+                    }
+                },
+            )
+        });
     });
 
     let s = shared.clone();
     let w = ui.as_weak();
     ui.on_reset_timing(move || {
         let ui = w.unwrap();
+        // Unsaved clicks would otherwise land after the reset.
+        TIMING_TIMER.with(|t| t.stop());
+        TIMING_EDITS.with(|e| e.borrow_mut().take());
         let mut changed = false;
         update(&ui, &s, |c| {
             changed = c.timing != config::Timing::default();
@@ -1641,6 +1696,40 @@ mod tests {
         );
         assert_eq!(apply_timing(&mut t, "nope", 1), None);
         assert_eq!((t.check_secs, t.fail_limit, t.leak_secs), (5, 5, 10));
+    }
+
+    #[test]
+    fn timing_edits_coalesce_per_setting() {
+        let mut e = TimingEdits::default();
+        e.push("check", 6);
+        e.push("leak", 40);
+        e.push("check", 60);
+        assert_eq!(
+            e.take(),
+            vec![("check".to_string(), 60), ("leak".to_string(), 40)]
+        );
+        assert!(e.take().is_empty());
+    }
+
+    #[test]
+    fn location_kept_when_fallback_has_none() {
+        let de = |ip: &str| lookup::Located {
+            ip: ip.parse().unwrap(),
+            country_code: Some("DE".into()),
+            place: Some("Germany".into()),
+        };
+        let bare = |ip: &str| lookup::Located {
+            ip: ip.parse().unwrap(),
+            country_code: None,
+            place: None,
+        };
+        let mut last = None;
+        assert_eq!(fill_location(&mut last, de("1.2.3.4")), de("1.2.3.4"));
+        // ipify answered for the same IP: keep the place, so the status doesn't flicker.
+        assert_eq!(fill_location(&mut last, bare("1.2.3.4")), de("1.2.3.4"));
+        // A different IP never borrows the old place.
+        assert_eq!(fill_location(&mut last, bare("5.6.7.8")), bare("5.6.7.8"));
+        assert_eq!(fill_location(&mut last, bare("1.2.3.4")), bare("1.2.3.4"));
     }
 
     #[test]

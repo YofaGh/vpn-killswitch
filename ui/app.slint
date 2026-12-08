@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView, SpinBox, Switch } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView, Switch } from "std-widgets.slint";
 
 export struct ProgramRow {
     name: string,
@@ -25,6 +25,7 @@ global Icons {
     out property <string> back: "\u{E72B}";
     out property <string> add: "\u{E710}";
     out property <string> remove: "\u{E711}";
+    out property <string> minus: "\u{E738}";
     out property <string> copy: "\u{E8C8}";
 }
 
@@ -130,25 +131,52 @@ component SectionLabel inherits Text {
 }
 
 // Label on the left, number field on the right, for the Timing section.
+// A setting with − and + buttons. No mouse-wheel handling, so scrolling the page never changes it.
 component TimingRow inherits HorizontalLayout {
     in property <string> title;
     in property <int> minimum;
     in property <int> maximum;
+    in property <int> step: 1;
     in-out property <int> value;
     callback edited(int);
     spacing: 12px;
+    function change(delta: int) {
+        let v = max(minimum, min(maximum, value + delta));
+        if v != value {
+            value = v;
+            edited(v);
+        }
+    }
     Text {
         text: title;
         vertical-alignment: center;
         horizontal-stretch: 1;
     }
-    SpinBox {
-        width: 120px;
-        minimum: minimum;
-        maximum: maximum;
-        value <=> value;
-        accessible-label: title;
-        edited(v) => { edited(v); }
+    HorizontalLayout {
+        spacing: 4px;
+        IconButton {
+            glyph: Icons.minus;
+            label: "Decrease " + title;
+            outlined: true;
+            size: 32px;
+            clicked => { change(-step); }
+        }
+        Text {
+            text: value;
+            width: 48px;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: text;
+            accessible-label: title;
+        }
+        IconButton {
+            glyph: Icons.add;
+            label: "Increase " + title;
+            outlined: true;
+            size: 32px;
+            clicked => { change(step); }
+        }
     }
 }
 
@@ -752,6 +780,7 @@ export component AppWindow inherits Window {
                             title: "Leak checks every (s)";
                             minimum: 10;
                             maximum: 600;
+                            step: 10;
                             value <=> root.leak-secs;
                             edited(v) => { set-timing("leak", v); }
                         }

@@ -13,8 +13,10 @@ export component AppWindow inherits Window {
     // Read by Rust to paint the native title bar the same colour.
     out property <color> background-color: Palette.background;
     out property <color> text-color: Palette.foreground;
-    min-width: 820px;
-    min-height: 460px;
+    preferred-width: 860px;
+    preferred-height: 600px;
+    min-width: 620px;
+    min-height: 420px;
 
     in property <[string]> whitelist;
     in property <[ProgramRow]> programs;
@@ -22,6 +24,7 @@ export component AppWindow inherits Window {
     in property <string> status-text: "Starting…";
     in property <string> status-kind: "idle"; // ok | off | idle | warn
     in property <string> message;
+    in property <[string]> log; // newest first
     in property <string> pending-ip;
     in-out property <string> ip-draft <=> ip-input.text;
     in-out property <string> program-draft <=> program-input.text;
@@ -144,5 +147,19 @@ export component AppWindow inherits Window {
             Button { text: "No"; clicked => { cancel-add(); } }
         }
         if message != "": Text { text: message; wrap: word-wrap; color: #c0392b; }
+
+        GroupBox {
+            title: "Log";
+            vertical-stretch: 0;
+            ListView {
+                height: 96px;
+                for line in log: Text {
+                    text: line;
+                    font-size: 12px;
+                    overflow: elide;
+                    color: Palette.foreground.with-alpha(0.75);
+                }
+            }
+        }
     }
 }

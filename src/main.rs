@@ -2,6 +2,7 @@
 
 mod config;
 mod decide;
+mod eventlog;
 mod instance;
 mod kill;
 mod lookup;
@@ -34,6 +35,20 @@ fn to_model(items: &[String]) -> ModelRc<SharedString> {
 thread_local! {
     /// Latest "N running" per (lowercase name, children), from the watcher. UI thread only.
     static COUNTS: std::cell::RefCell<HashMap<(String, bool), usize>> = std::cell::RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    static LOG: std::cell::RefCell<eventlog::EventLog> = std::cell::RefCell::new(eventlog::EventLog::default());
+}
+
+/// Add a timestamped line to the log panel. UI thread only.
+fn log_event(ui: &AppWindow, message: &str) {
+    LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        if log.push(&now_hms(), message) {
+            ui.set_log(ModelRc::new(VecModel::from(log.lines().map(SharedString::from).collect::<Vec<_>>())));
+        }
+    });
 }
 
 fn program_rows(programs: &[Program]) -> Vec<ProgramRow> {
@@ -92,11 +107,16 @@ fn update(ui: &AppWindow, shared: &Shared, change: impl FnOnce(&mut Config)) {
 }
 
 fn add_whitelist(ui: &AppWindow, shared: &Shared, ip: IpAddr) {
+    let mut added = false;
     update(ui, shared, |c| {
         if !decide::parse_whitelist(&c.whitelist).contains(&ip) {
             c.whitelist.push(ip.to_string());
+            added = true;
         }
     });
+    if added {
+        log_event(ui, &format!("Whitelisted {ip}"));
+    }
 }
 
 /// Look up the public IP off the UI thread, then run `then` back on it.
@@ -119,8 +139,8 @@ fn now_hms() -> String {
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
 
-/// Status suffix describing a kill, or `None` when nothing matched.
-fn kill_note(report: &kill::KillReport, time: &str) -> Option<String> {
+/// "killed a, b; could not kill c", or `None` when nothing matched.
+fn kill_summary(report: &kill::KillReport) -> Option<String> {
     let mut parts = Vec::new();
     if !report.killed.is_empty() {
         parts.push(format!("killed {}", report.killed.join(", ")));
@@ -128,7 +148,12 @@ fn kill_note(report: &kill::KillReport, time: &str) -> Option<String> {
     if !report.failed.is_empty() {
         parts.push(format!("could not kill {}", report.failed.join(", ")));
     }
-    (!parts.is_empty()).then(|| format!("last kill {time}: {}", parts.join("; ")))
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// Status suffix describing a kill, or `None` when nothing matched.
+fn kill_note(report: &kill::KillReport, time: &str) -> Option<String> {
+    kill_summary(report).map(|s| format!("last kill {time}: {s}"))
 }
 
 /// Runs one check; a panic becomes a red status instead of a dead watcher.
@@ -168,7 +193,9 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
         }
     };
     let mut last_kill: Option<String> = None;
+    let mut last_status: Option<(&'static str, String)> = None;
     loop {
+        let mut killed_now: Option<String> = None;
         let (kind, mut text) = guarded(|| {
             let whitelist = decide::parse_whitelist(&shared.lock().unwrap_or_else(|p| p.into_inner()).whitelist);
             let verdict = decider.step(&whitelist, lookup::public_ip(proxy::system_proxy().as_deref()));
@@ -183,6 +210,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
                 if let Some(note) = kill_note(&report, &now_hms()) {
                     last_kill = Some(note);
                 }
+                killed_now = kill_summary(&report);
             }
             let me = std::process::id();
             let counts: HashMap<(String, bool), usize> = programs
@@ -197,10 +225,21 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
             });
             verdict_status(&verdict, protection)
         });
+        let mut events = Vec::new();
+        if eventlog::status_changed(last_status.as_ref().map(|(k, t)| (*k, t.as_str())), kind, &text) {
+            events.push(text.clone());
+        }
+        last_status = Some((kind, text.clone()));
+        events.extend(killed_now.map(|s| format!("{}{}", s[..1].to_uppercase(), &s[1..])));
         if let Some(note) = &last_kill {
             text = format!("{text}  ·  {note}");
         }
-        let _ = weak.upgrade_in_event_loop(move |ui| show_status(&ui, kind, &text));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            show_status(&ui, kind, &text);
+            for e in &events {
+                log_event(&ui, e);
+            }
+        });
         std::thread::sleep(CHECK_INTERVAL);
     }
 }
@@ -353,11 +392,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let s = shared.clone();
     let w = ui.as_weak();
     ui.on_remove_ip(move |i| {
-        update(&w.unwrap(), &s, |c| {
+        let ui = w.unwrap();
+        let mut removed = None;
+        update(&ui, &s, |c| {
             if (i as usize) < c.whitelist.len() {
-                c.whitelist.remove(i as usize);
+                removed = Some(c.whitelist.remove(i as usize));
             }
-        })
+        });
+        if let Some(ip) = removed {
+            log_event(&ui, &format!("Removed {ip} from the whitelist"));
+        }
     });
 
     let s = shared.clone();
@@ -370,32 +414,49 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
         ui.set_message(SharedString::new());
+        let mut added = false;
         update(&ui, &s, |c| {
             if !c.programs.iter().any(|p| p.name.to_lowercase() == name.to_lowercase()) {
-                c.programs.push(Program::new(name));
+                c.programs.push(Program::new(name.clone()));
+                added = true;
             }
         });
+        if added {
+            log_event(&ui, &format!("Added program {name}"));
+        }
         ui.set_program_draft(SharedString::new());
     });
 
     let s = shared.clone();
     let w = ui.as_weak();
     ui.on_set_program_enabled(move |i, on| {
-        update(&w.unwrap(), &s, |c| {
+        let ui = w.unwrap();
+        let mut name = None;
+        update(&ui, &s, |c| {
             if let Some(p) = c.programs.get_mut(i as usize) {
                 p.enabled = on;
+                name = Some(p.name.clone());
             }
-        })
+        });
+        if let Some(name) = name {
+            log_event(&ui, &format!("{name} {}", if on { "enabled" } else { "disabled" }));
+        }
     });
 
     let s = shared.clone();
     let w = ui.as_weak();
     ui.on_set_program_children(move |i, on| {
-        update(&w.unwrap(), &s, |c| {
+        let ui = w.unwrap();
+        let mut name = None;
+        update(&ui, &s, |c| {
             if let Some(p) = c.programs.get_mut(i as usize) {
                 p.children = on;
+                name = Some(p.name.clone());
             }
-        })
+        });
+        if let Some(name) = name {
+            log_event(&ui, &format!("{name}: kill children {}", if on { "on" } else { "off" }));
+        }
     });
 
     let s = shared.clone();
@@ -403,6 +464,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_set_protection(move |on| {
         let ui = w.unwrap();
         update(&ui, &s, |c| c.protection = on);
+        log_event(&ui, if on { "Protection turned on" } else { "Protection turned off: nothing will be killed" });
         // The next check (a few seconds) brings the full status.
         show_status(&ui, "idle", if on { "Protection on · checking…" } else { "Paused · checking…" });
     });
@@ -410,11 +472,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let s = shared.clone();
     let w = ui.as_weak();
     ui.on_remove_program(move |i| {
-        update(&w.unwrap(), &s, |c| {
+        let ui = w.unwrap();
+        let mut removed = None;
+        update(&ui, &s, |c| {
             if (i as usize) < c.programs.len() {
-                c.programs.remove(i as usize);
+                removed = Some(c.programs.remove(i as usize).name);
             }
-        })
+        });
+        if let Some(name) = removed {
+            log_event(&ui, &format!("Removed program {name}"));
+        }
     });
 
     let weak = ui.as_weak();
@@ -480,6 +547,13 @@ mod tests {
         assert_eq!(tray_tooltip("VPN OK (1.2.3.4)"), "VPN Kill Switch: VPN OK (1.2.3.4)");
         let long = tray_tooltip(&"x".repeat(300));
         assert!(long.chars().count() <= 127 && long.ends_with('…'), "{long}");
+    }
+
+    #[test]
+    fn kill_summary_formats() {
+        assert_eq!(kill_summary(&kill::KillReport::default()), None);
+        let r = kill::KillReport { killed: vec!["a.exe".into()], failed: vec![] };
+        assert_eq!(kill_summary(&r).as_deref(), Some("killed a.exe"));
     }
 
     #[test]

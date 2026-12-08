@@ -12,20 +12,41 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match Cargo.toml version $v" }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo build --release
-      - name: Checksum
+      - name: WiX Toolset v3
+        shell: pwsh
+        run: |
+          if (-not $env:WIX -or -not (Test-Path "$env:WIX\bin\candle.exe")) {
+            Invoke-WebRequest https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile "$env:RUNNER_TEMP\wix.zip"
+            Expand-Archive "$env:RUNNER_TEMP\wix.zip" "$env:RUNNER_TEMP\wix\bin"
+            "WIX=$env:RUNNER_TEMP\wix\" >> $env:GITHUB_ENV
+          }
+      - name: MSI installer
+        shell: pwsh
+        run: ./installer/build-msi.ps1
+      - name: Checksums
         shell: pwsh
         working-directory: target/release
-        run: (Get-FileHash VPNKillSwitch.exe -Algorithm SHA256).Hash.ToLower() + "  VPNKillSwitch.exe" | Out-File VPNKillSwitch.exe.sha256 -Encoding ascii
-      - uses: softprops/action-gh-release@v2
+        run: |
+          foreach ($f in 'VPNKillSwitch.exe', 'VPNKillSwitch.msi') {
+            (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() + "  $f" | Out-File "$f.sha256" -Encoding ascii
+          }
+      - uses: actions/upload-artifact@v4
         with:
-          generate_release_notes: true
-          files: |
+          name: windows
+          path: |
             target/release/VPNKillSwitch.exe
             target/release/VPNKillSwitch.exe.sha256
+            target/release/VPNKillSwitch.msi
+            target/release/VPNKillSwitch.msi.sha256
 
   linux:
     runs-on: ubuntu-latest
@@ -39,9 +60,29 @@ jobs:
       - name: Checksum
         working-directory: target/release
         run: sha256sum VPNKillSwitch > VPNKillSwitch.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            target/release/VPNKillSwitch
+            target/release/VPNKillSwitch.sha256
+
+  # One job publishes everything, so the two builds can't race to create the release.
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install scripts and icon
+        run: |
+          cp installer/install.sh installer/install.ps1 dist/
+          cp docs/icon.png dist/vpn-killswitch.png
+          ls -l dist
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            target/release/VPNKillSwitch
-            target/release/VPNKillSwitch.sha256
+          files: dist/*

@@ -12,9 +12,11 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            bin: VPNKillSwitch.exe
+            files: |
+              target/release/VPNKillSwitch.exe
+              target/release/VPNKillSwitch.msi
           - os: ubuntu-latest
-            bin: VPNKillSwitch
+            files: target/release/VPNKillSwitch
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +31,20 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      - name: WiX Toolset v3
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not $env:WIX -or -not (Test-Path "$env:WIX\bin\candle.exe")) {
+            Invoke-WebRequest https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile "$env:RUNNER_TEMP\wix.zip"
+            Expand-Archive "$env:RUNNER_TEMP\wix.zip" "$env:RUNNER_TEMP\wix\bin"
+            "WIX=$env:RUNNER_TEMP\wix\" >> $env:GITHUB_ENV
+          }
+      - name: MSI installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./installer/build-msi.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: VPNKillSwitch-${{ runner.os }}
-          path: target/release/${{ matrix.bin }}
+          path: ${{ matrix.files }}

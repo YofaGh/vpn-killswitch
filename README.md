@@ -35,14 +35,52 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Pin on top**, a **settings page** with light, dark or auto theme, and a compact custom title bar.
 - **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No installer, no admin rights, no telemetry: the only network calls are the IP checks.
 
-## Download
+## Install
 
-From the [latest release](https://github.com/YofaGh/vpn-killswitch/releases/latest):
+Everything is on the [latest release](https://github.com/YofaGh/vpn-killswitch/releases/latest) page. Every file there has a `.sha256` checksum next to it.
 
-- **Windows:** `VPNKillSwitch.exe`. Run it; it's portable, put it anywhere. SmartScreen may warn about an unsigned app: choose **More info → Run anyway**, or build it yourself (below).
-- **Linux** (x86-64, GNOME or KDE, X11 or Wayland): `VPNKillSwitch`. Make it executable with `chmod +x VPNKillSwitch` and run it.
+### Windows
 
-### Linux notes
+Pick one:
+
+- **Installer:** download and run `VPNKillSwitch.msi`. It installs to Program Files and adds a Start menu entry. It asks for admin rights once, to install; the app itself runs without them. Update by running a newer MSI, and uninstall from **Settings → Apps**.
+- **One command, no admin rights:** in PowerShell, run
+
+  ```powershell
+  irm https://github.com/YofaGh/vpn-killswitch/releases/latest/download/install.ps1 | iex
+  ```
+
+  It puts the app in `%LOCALAPPDATA%\Programs\VPNKillSwitch`, checks its checksum, and adds a Start menu shortcut. Run it again to update. To uninstall:
+
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/YofaGh/vpn-killswitch/releases/latest/download/install.ps1))) -Uninstall
+  ```
+
+- **Portable:** download `VPNKillSwitch.exe` and run it from anywhere.
+
+SmartScreen may warn about an unsigned app: choose **More info → Run anyway**, or build it yourself (below).
+
+### Linux
+
+x86-64, on GNOME or KDE, X11 or Wayland. Pick one:
+
+- **One command, no root:**
+
+  ```sh
+  curl -fsSL https://github.com/YofaGh/vpn-killswitch/releases/latest/download/install.sh | sh
+  ```
+
+  It puts the app in `~/.local/bin/vpn-killswitch`, checks its checksum, and adds it to your app menu. Run it again to update. To uninstall:
+
+  ```sh
+  curl -fsSL https://github.com/YofaGh/vpn-killswitch/releases/latest/download/install.sh | sh -s -- --uninstall
+  ```
+
+- **Portable:** download `VPNKillSwitch`, then `chmod +x VPNKillSwitch` and run it.
+
+Uninstalling never deletes your settings.
+
+#### Linux notes
 
 - **Tray.** KDE shows the tray icon as is. GNOME needs the AppIndicator extension (Ubuntu has it on by default). Without a tray, closing the window minimizes it instead of hiding it, so protection never runs out of sight.
 - **Wayland** desktops run the window through XWayland, so **pin on top** works everywhere. On fractional scaling it can look slightly soft.
@@ -94,14 +132,22 @@ cargo build --release   # target/release/VPNKillSwitch(.exe)
 
 ## Releasing
 
-Push a tag that starts with `v`:
+1. Set the new `version` in `Cargo.toml` and commit.
+2. Push a tag `v` plus that version:
 
-```powershell
-git tag v0.1.0
-git push origin v0.1.0
-```
+   ```powershell
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
 
-GitHub Actions runs the tests, builds `VPNKillSwitch.exe` on Windows and `VPNKillSwitch` on Linux, and publishes a release with both and their SHA-256 checksums. Every push and pull request also runs formatting, clippy, the tests, and a release build on both systems.
+GitHub Actions checks that the tag matches `Cargo.toml`, runs the tests, and publishes one release with:
+
+- `VPNKillSwitch.exe` (portable) and `VPNKillSwitch.msi` (installer) for Windows
+- `VPNKillSwitch` for Linux
+- `install.ps1`, `install.sh` and the icon they use
+- a `.sha256` checksum for each build
+
+Every push and pull request also runs formatting, clippy, the tests, and a release build on both systems, plus the MSI on Windows. To build the MSI yourself, install [WiX Toolset v3](https://github.com/wixtoolset/wix3/releases) and run `installer\build-msi.ps1` after `cargo build --release`.
 
 ## License
 

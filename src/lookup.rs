@@ -5,10 +5,35 @@ use std::time::Duration;
 const IPLEAK: &str = "https://ipv4.ipleak.net/json/";
 const IPIFY: &str = "https://api.ipify.org";
 
-/// `ip` field of the ipleak.net/json/ response.
-pub fn parse_ipleak(body: &str) -> Option<IpAddr> {
+/// The public IP and, when the service says, where it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Located {
+    pub ip: IpAddr,
+    pub country_code: Option<String>,
+    /// "Country, City" or "Country".
+    pub place: Option<String>,
+}
+
+/// ipleak.net/json/ response: `ip`, plus country and city when present.
+pub fn parse_ipleak(body: &str) -> Option<Located> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    v.get("ip")?.as_str()?.parse().ok()
+    let ip = v.get("ip")?.as_str()?.parse().ok()?;
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+    };
+    let place = match (field("country_name"), field("city_name")) {
+        (Some(country), Some(city)) => Some(format!("{country}, {city}")),
+        (country, _) => country,
+    };
+    Some(Located {
+        ip,
+        country_code: field("country_code"),
+        place,
+    })
 }
 
 /// api.ipify.org plain-text body.
@@ -17,7 +42,7 @@ pub fn parse_ipify(body: &str) -> Option<IpAddr> {
 }
 
 /// Public IP via ipleak, falling back to ipify; through `proxy` when given.
-pub fn public_ip(proxy: Option<&str>, timeout: Duration) -> Result<IpAddr, String> {
+pub fn public_ip(proxy: Option<&str>, timeout: Duration) -> Result<Located, String> {
     let proxy = match proxy {
         // A broken proxy URL must fail the lookup (fail closed), not silently go direct.
         Some(url) => Some(ureq::Proxy::new(url).map_err(|e| format!("bad proxy {url}: {e}"))?),
@@ -28,7 +53,7 @@ pub fn public_ip(proxy: Option<&str>, timeout: Duration) -> Result<IpAddr, Strin
         .proxy(proxy) // explicit, so ureq never picks up proxy env vars on its own
         .build()
         .into();
-    let fetch = |url: &str, parse: fn(&str) -> Option<IpAddr>| -> Result<IpAddr, String> {
+    let fetch = |url: &str, parse: fn(&str) -> Option<Located>| -> Result<Located, String> {
         let body = agent
             .get(url)
             .call()
@@ -38,7 +63,15 @@ pub fn public_ip(proxy: Option<&str>, timeout: Duration) -> Result<IpAddr, Strin
             .map_err(|e| e.to_string())?;
         parse(&body).ok_or_else(|| "unexpected response".to_string())
     };
-    fetch(IPLEAK, parse_ipleak).or_else(|_| fetch(IPIFY, parse_ipify))
+    fetch(IPLEAK, parse_ipleak).or_else(|_| {
+        fetch(IPIFY, |body| {
+            parse_ipify(body).map(|ip| Located {
+                ip,
+                country_code: None,
+                place: None,
+            })
+        })
+    })
 }
 
 #[cfg(test)]
@@ -46,11 +79,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipleak_ok() {
-        assert_eq!(
-            parse_ipleak(r#"{"ip":"185.12.34.56","country_code":"DE"}"#),
-            Some("185.12.34.56".parse().unwrap())
-        );
+    fn ipleak_with_location() {
+        let l = parse_ipleak(
+            r#"{"ip":"185.12.34.56","country_code":"DE","country_name":"Germany","city_name":"Frankfurt"}"#,
+        )
+        .unwrap();
+        assert_eq!(l.ip, "185.12.34.56".parse::<IpAddr>().unwrap());
+        assert_eq!(l.country_code.as_deref(), Some("DE"));
+        assert_eq!(l.place.as_deref(), Some("Germany, Frankfurt"));
+    }
+    #[test]
+    fn ipleak_no_city_is_country_only() {
+        let l = parse_ipleak(
+            r#"{"ip":"1.2.3.4","country_code":"DE","country_name":"Germany","city_name":null}"#,
+        )
+        .unwrap();
+        assert_eq!(l.place.as_deref(), Some("Germany"));
+    }
+    #[test]
+    fn ipleak_empty_fields_absent() {
+        let l =
+            parse_ipleak(r#"{"ip":"1.2.3.4","country_code":"","country_name":"","city_name":""}"#)
+                .unwrap();
+        assert_eq!((l.country_code, l.place), (None, None));
     }
     #[test]
     fn ipleak_bad() {

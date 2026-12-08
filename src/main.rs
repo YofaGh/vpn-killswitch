@@ -254,7 +254,7 @@ fn lookup_then(
     ui.set_message("Checking your current IP…".into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(|| current_ip(timeout))
+        let result = std::panic::catch_unwind(|| current_ip(timeout).map(|l| l.ip))
             .unwrap_or_else(|_| Err("internal error".into()));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_message(SharedString::new());
@@ -263,14 +263,18 @@ fn lookup_then(
     });
 }
 
-fn current_ip(timeout: Duration) -> Result<IpAddr, String> {
+fn current_ip(timeout: Duration) -> Result<lookup::Located, String> {
     // Debug builds only: README screenshots show a documentation IP, not the real one.
     #[cfg(debug_assertions)]
     if let Some(ip) = std::env::var("VKS_DEMO_IP")
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        return Ok(ip);
+        return Ok(lookup::Located {
+            ip,
+            country_code: Some("DE".into()),
+            place: Some("Germany, Frankfurt".into()),
+        });
     }
     lookup::public_ip(proxy::system_proxy().as_deref(), timeout)
 }
@@ -689,17 +693,20 @@ fn combine_status(
 
 /// Status for one check. With protection off nothing is killed and the status stays grey.
 /// `has_entries`: the whitelist lists IPs, even if all are switched off.
+/// `place`: where the current IP is, shown after OK and OFF.
 fn verdict_status(
     verdict: &Verdict,
     protection: bool,
     has_entries: bool,
+    place: Option<&str>,
 ) -> (&'static str, String) {
+    let at = place.map(|p| format!(" · {p}")).unwrap_or_default();
     let (kind, text) = match verdict {
         Verdict::Idle if has_entries => ("idle", "All IPs are switched off".to_string()),
         Verdict::Idle => ("idle", "Add an IP to start watching".to_string()),
-        Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip})")),
+        Verdict::Ok(ip) => ("ok", format!("VPN OK ({ip}){at}")),
         Verdict::Warn(reason) => ("warn", reason.clone()),
-        Verdict::Kill(reason) => ("off", format!("VPN OFF: {reason}")),
+        Verdict::Kill(reason) => ("off", format!("VPN OFF: {reason}{at}")),
     };
     if protection {
         (kind, text)
@@ -739,10 +746,9 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                     !c.whitelist.is_empty(),
                 )
             };
-            let verdict = decider.step(
-                &whitelist,
-                current_ip(Duration::from_secs(t.lookup_timeout_secs)),
-            );
+            let looked = current_ip(Duration::from_secs(t.lookup_timeout_secs));
+            let place = looked.as_ref().ok().and_then(|l| l.place.clone());
+            let verdict = decider.step(&whitelist, looked.map(|l| l.ip));
             // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
             let (programs, protection) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -789,7 +795,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 refresh_programs(&ui, &programs);
             });
             combine_status(
-                verdict_status(&verdict, protection, has_entries),
+                verdict_status(&verdict, protection, has_entries, place.as_deref()),
                 &[("DNS", &dns), ("IPv6", &v6)],
                 protection,
             )
@@ -1613,13 +1619,32 @@ mod tests {
     }
 
     #[test]
+    fn status_shows_place() {
+        let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
+        assert_eq!(
+            verdict_status(&ok, true, true, Some("Germany, Frankfurt")).1,
+            "VPN OK (1.2.3.4) · Germany, Frankfurt"
+        );
+        assert_eq!(verdict_status(&ok, true, true, None).1, "VPN OK (1.2.3.4)");
+        let off = Verdict::Kill("IP 5.6.7.8 not in whitelist".into());
+        assert_eq!(
+            verdict_status(&off, true, true, Some("Iran")).1,
+            "VPN OFF: IP 5.6.7.8 not in whitelist · Iran"
+        );
+        assert_eq!(
+            verdict_status(&Verdict::Warn("x".into()), true, true, Some("Iran")).1,
+            "x"
+        );
+    }
+
+    #[test]
     fn idle_text_says_why() {
         assert_eq!(
-            verdict_status(&Verdict::Idle, true, false).1,
+            verdict_status(&Verdict::Idle, true, false, None).1,
             "Add an IP to start watching"
         );
         assert_eq!(
-            verdict_status(&Verdict::Idle, true, true).1,
+            verdict_status(&Verdict::Idle, true, true, None).1,
             "All IPs are switched off"
         );
     }
@@ -1637,17 +1662,17 @@ mod tests {
     #[test]
     fn paused_never_red_and_says_so() {
         let kill = Verdict::Kill("IP 1.1.1.1 not in whitelist".into());
-        assert_eq!(verdict_status(&kill, true, false).0, "off");
-        let (kind, text) = verdict_status(&kill, false, false);
+        assert_eq!(verdict_status(&kill, true, false, None).0, "off");
+        let (kind, text) = verdict_status(&kill, false, false, None);
         assert_eq!(kind, "idle");
         assert_eq!(text, "Paused · VPN OFF: IP 1.1.1.1 not in whitelist");
         let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
         assert_eq!(
-            verdict_status(&ok, false, false),
+            verdict_status(&ok, false, false, None),
             ("idle", "Paused · VPN OK (1.2.3.4)".to_string())
         );
         assert_eq!(
-            verdict_status(&ok, true, false),
+            verdict_status(&ok, true, false, None),
             ("ok", "VPN OK (1.2.3.4)".to_string())
         );
     }

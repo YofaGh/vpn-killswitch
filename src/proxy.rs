@@ -11,7 +11,8 @@ pub fn parse_proxy_server(raw: &str) -> Option<String> {
     let entry = |key: &str| {
         raw.split(';').find_map(|part| {
             let (k, v) = part.split_once('=')?;
-            (k.trim().eq_ignore_ascii_case(key) && !v.trim().is_empty()).then(|| v.trim().to_string())
+            (k.trim().eq_ignore_ascii_case(key) && !v.trim().is_empty())
+                .then(|| v.trim().to_string())
         })
     };
     entry("https")
@@ -41,11 +42,17 @@ mod tests {
 
     #[test]
     fn parse_plain() {
-        assert_eq!(p("127.0.0.1:10809").as_deref(), Some("http://127.0.0.1:10809"));
+        assert_eq!(
+            p("127.0.0.1:10809").as_deref(),
+            Some("http://127.0.0.1:10809")
+        );
     }
     #[test]
     fn parse_prefers_https() {
-        assert_eq!(p("http=127.0.0.1:1;https=127.0.0.1:2").as_deref(), Some("http://127.0.0.1:2"));
+        assert_eq!(
+            p("http=127.0.0.1:1;https=127.0.0.1:2").as_deref(),
+            Some("http://127.0.0.1:2")
+        );
     }
     #[test]
     fn parse_http_only() {
@@ -53,11 +60,17 @@ mod tests {
     }
     #[test]
     fn parse_socks() {
-        assert_eq!(p("socks=127.0.0.1:10808").as_deref(), Some("socks5://127.0.0.1:10808"));
+        assert_eq!(
+            p("socks=127.0.0.1:10808").as_deref(),
+            Some("socks5://127.0.0.1:10808")
+        );
     }
     #[test]
     fn parse_trims() {
-        assert_eq!(p("  127.0.0.1:10809  ").as_deref(), Some("http://127.0.0.1:10809"));
+        assert_eq!(
+            p("  127.0.0.1:10809  ").as_deref(),
+            Some("http://127.0.0.1:10809")
+        );
     }
     #[test]
     fn parse_empty() {

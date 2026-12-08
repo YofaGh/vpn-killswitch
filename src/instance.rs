@@ -1,7 +1,9 @@
 //! One copy at a time: a second launch asks the first to show its window, then exits.
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+};
 
 /// A named auto-reset event: owning it means we are the first copy.
 pub enum Instance {

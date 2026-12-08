@@ -14,7 +14,11 @@ pub struct Config {
 // Hand-written: a derived Default would start with protection off (fail open).
 impl Default for Config {
     fn default() -> Self {
-        Config { protection: true, whitelist: Vec::new(), programs: Vec::new() }
+        Config {
+            protection: true,
+            whitelist: Vec::new(),
+            programs: Vec::new(),
+        }
     }
 }
 
@@ -30,7 +34,11 @@ pub struct Program {
 
 impl Program {
     pub fn new(name: impl Into<String>) -> Self {
-        Program { name: name.into(), enabled: true, children: false }
+        Program {
+            name: name.into(),
+            enabled: true,
+            children: false,
+        }
     }
 }
 
@@ -56,13 +64,23 @@ impl From<ProgramFile> for Program {
     fn from(p: ProgramFile) -> Self {
         match p {
             ProgramFile::Name(name) => Program::new(name),
-            ProgramFile::Full { name, enabled, children } => Program { name, enabled, children },
+            ProgramFile::Full {
+                name,
+                enabled,
+                children,
+            } => Program {
+                name,
+                enabled,
+                children,
+            },
         }
     }
 }
 
 pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     base.join("vpn-killswitch").join("config.json")
 }
 
@@ -83,7 +101,8 @@ pub fn load(path: &Path) -> Result<Config, String> {
     }
     let mut bad = path.as_os_str().to_owned();
     bad.push(".bad");
-    std::fs::rename(path, bad).map_err(|e| format!("Settings file is damaged and could not be set aside ({e})"))?;
+    std::fs::rename(path, bad)
+        .map_err(|e| format!("Settings file is damaged and could not be set aside ({e})"))?;
     Ok(Config::default())
 }
 
@@ -105,7 +124,10 @@ mod tests {
     #[test]
     fn load_missing_returns_default() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load(&dir.path().join("config.json")).unwrap(), Config::default());
+        assert_eq!(
+            load(&dir.path().join("config.json")).unwrap(),
+            Config::default()
+        );
     }
 
     #[test]
@@ -115,7 +137,11 @@ mod tests {
         let cfg = Config {
             protection: false,
             whitelist: vec!["1.2.3.4".into()],
-            programs: vec![Program { name: "*tele*".into(), enabled: false, children: true }],
+            programs: vec![Program {
+                name: "*tele*".into(),
+                enabled: false,
+                children: true,
+            }],
         };
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path).unwrap(), cfg);
@@ -125,7 +151,11 @@ mod tests {
     fn bom_file_loads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        std::fs::write(&path, "\u{feff}{\"whitelist\":[\"1.2.3.4\"],\"programs\":[]}").unwrap();
+        std::fs::write(
+            &path,
+            "\u{feff}{\"whitelist\":[\"1.2.3.4\"],\"programs\":[]}",
+        )
+        .unwrap();
         assert_eq!(load(&path).unwrap().whitelist, vec!["1.2.3.4".to_string()]);
     }
 
@@ -137,7 +167,10 @@ mod tests {
         bytes.extend("{}".encode_utf16().flat_map(u16::to_le_bytes));
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(load(&path).unwrap(), Config::default());
-        assert_eq!(std::fs::read(dir.path().join("config.json.bad")).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(dir.path().join("config.json.bad")).unwrap(),
+            bytes
+        );
     }
 
     #[test]
@@ -149,7 +182,11 @@ mod tests {
     fn old_file_loads_with_protection_and_programs_enabled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        std::fs::write(&path, r#"{"whitelist":["1.2.3.4"],"programs":["telegram.exe"]}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"whitelist":["1.2.3.4"],"programs":["telegram.exe"]}"#,
+        )
+        .unwrap();
         let cfg = load(&path).unwrap();
         assert!(cfg.protection);
         assert_eq!(cfg.programs, vec![Program::new("telegram.exe")]);

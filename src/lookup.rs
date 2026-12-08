@@ -59,7 +59,10 @@ mod tests {
     }
     #[test]
     fn ipify_ok() {
-        assert_eq!(parse_ipify("2001:db8::1\n"), Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(
+            parse_ipify("2001:db8::1\n"),
+            Some("2001:db8::1".parse().unwrap())
+        );
     }
     #[test]
     fn ipify_empty() {

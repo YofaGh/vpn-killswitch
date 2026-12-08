@@ -22,8 +22,12 @@ pub fn blend(window: &slint::Window, bg: slint::Color, fg: slint::Color) -> bool
     };
 
     let handle = window.window_handle();
-    let Ok(handle) = handle.window_handle() else { return false };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else { return true }; // not Win32: nothing to do
+    let Ok(handle) = handle.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return true;
+    }; // not Win32: nothing to do
     let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
 
     let (r, g, b) = (bg.red(), bg.green(), bg.blue());
@@ -31,7 +35,9 @@ pub fn blend(window: &slint::Window, bg: slint::Color, fg: slint::Color) -> bool
     let colour = colorref(r, g, b);
     // Purely cosmetic: failures (e.g. Windows 10 lacks CAPTION_COLOR) just leave the default bar.
     unsafe {
-        let set = |attr: i32, value: *const u32| DwmSetWindowAttribute(hwnd, attr as u32, value.cast(), 4);
+        let set = |attr: i32, value: *const u32| {
+            DwmSetWindowAttribute(hwnd, attr as u32, value.cast(), 4)
+        };
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast());
         set(DWMWA_CAPTION_COLOR, &colour);
         set(DWMWA_BORDER_COLOR, &colour);

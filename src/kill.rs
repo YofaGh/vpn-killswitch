@@ -58,7 +58,10 @@ pub fn name_matches(process_name: &str, entry: &str) -> bool {
     if !entry.contains('*') {
         return name == entry || name == format!("{entry}.exe");
     }
-    glob(&entry, &name) || name.strip_suffix(".exe").is_some_and(|stem| glob(&entry, stem))
+    glob(&entry, &name)
+        || name
+            .strip_suffix(".exe")
+            .is_some_and(|stem| glob(&entry, stem))
 }
 
 /// Why an entry can't be used, or Ok. Checked when adding and again before every kill,
@@ -69,10 +72,14 @@ pub fn validate(entry: &str) -> Result<(), String> {
         return Err("Type a program name".into());
     }
     if entry.contains('*') && entry.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
-        return Err(format!("\"{entry}\" is too broad: a pattern needs at least 3 letters, like *telegram*"));
+        return Err(format!(
+            "\"{entry}\" is too broad: a pattern needs at least 3 letters, like *telegram*"
+        ));
     }
     if let Some(hit) = PROTECTED.iter().find(|p| name_matches(p, entry)) {
-        return Err(format!("\"{entry}\" would also kill {hit}, a Windows process"));
+        return Err(format!(
+            "\"{entry}\" would also kill {hit}, a Windows process"
+        ));
     }
     Ok(())
 }
@@ -92,7 +99,10 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
     if validate(&program.name).is_err() {
         return Vec::new();
     }
-    let mut found: Vec<&Proc> = procs.iter().filter(|p| name_matches(&p.name, &program.name)).collect();
+    let mut found: Vec<&Proc> = procs
+        .iter()
+        .filter(|p| name_matches(&p.name, &program.name))
+        .collect();
     if program.children {
         let mut kids: HashMap<u32, Vec<&Proc>> = HashMap::new();
         for p in procs {
@@ -114,7 +124,11 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
             i += 1;
         }
     }
-    let mut pids: Vec<u32> = found.iter().map(|p| p.pid).filter(|&pid| pid != me).collect();
+    let mut pids: Vec<u32> = found
+        .iter()
+        .map(|p| p.pid)
+        .filter(|&pid| pid != me)
+        .collect();
     pids.sort_unstable();
     pids.dedup();
     pids
@@ -147,14 +161,24 @@ pub struct KillReport {
 /// Kill what every enabled program targets in `procs` (from a fresh `snapshot`).
 pub fn kill_matching(sys: &sysinfo::System, procs: &[Proc], programs: &[Program]) -> KillReport {
     let me = std::process::id();
-    let mut pids: Vec<u32> = programs.iter().filter(|p| p.enabled).flat_map(|p| targets(procs, p, me)).collect();
+    let mut pids: Vec<u32> = programs
+        .iter()
+        .filter(|p| p.enabled)
+        .flat_map(|p| targets(procs, p, me))
+        .collect();
     pids.sort_unstable();
     pids.dedup();
     let mut report = KillReport::default();
     for pid in pids {
-        let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) else { continue };
+        let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) else {
+            continue;
+        };
         let name = p.name().to_string_lossy().into_owned();
-        let list = if p.kill() { &mut report.killed } else { &mut report.failed };
+        let list = if p.kill() {
+            &mut report.killed
+        } else {
+            &mut report.failed
+        };
         list.push(name);
     }
     // Apps like Telegram run several processes with one name; show each name once.
@@ -207,10 +231,19 @@ mod tests {
     }
 
     fn p(pid: u32, parent: u32, start: u64, name: &str) -> Proc {
-        Proc { pid, parent: Some(parent), start, name: name.into() }
+        Proc {
+            pid,
+            parent: Some(parent),
+            start,
+            name: name.into(),
+        }
     }
     fn prog(name: &str, children: bool) -> Program {
-        Program { name: name.into(), enabled: true, children }
+        Program {
+            name: name.into(),
+            enabled: true,
+            children,
+        }
     }
 
     #[test]
@@ -233,14 +266,22 @@ mod tests {
     #[test]
     fn unknown_start_time_is_not_a_child() {
         // Start 0 = couldn't open the process (e.g. elevated): the age check can't be trusted.
-        let procs = [p(10, 1, 0, "app.exe"), p(30, 10, 50, "unrelated.exe"), p(40, 10, 0, "also.exe")];
+        let procs = [
+            p(10, 1, 0, "app.exe"),
+            p(30, 10, 50, "unrelated.exe"),
+            p(40, 10, 0, "also.exe"),
+        ];
         assert_eq!(targets(&procs, &prog("app.exe", true), 0), vec![10]);
         let procs = [p(10, 1, 100, "app.exe"), p(40, 10, 0, "unknown.exe")];
         assert_eq!(targets(&procs, &prog("app.exe", true), 0), vec![10]);
     }
     #[test]
     fn never_targets_itself_or_invalid_entries() {
-        let procs = [p(10, 1, 100, "app.exe"), p(11, 10, 101, "vpn-killswitch.exe"), p(4, 0, 0, "explorer.exe")];
+        let procs = [
+            p(10, 1, 100, "app.exe"),
+            p(11, 10, 101, "vpn-killswitch.exe"),
+            p(4, 0, 0, "explorer.exe"),
+        ];
         assert_eq!(targets(&procs, &prog("app.exe", true), 11), vec![10]);
         assert!(targets(&procs, &prog("explorer.exe", false), 0).is_empty());
         assert!(targets(&procs, &prog("*e*", false), 0).is_empty());
@@ -254,6 +295,10 @@ mod live {
     fn live_snapshot() {
         let mut sys = sysinfo::System::new().unwrap();
         let procs = super::snapshot(&mut sys);
-        println!("{} processes, e.g. {:?}", procs.len(), procs.iter().take(3).collect::<Vec<_>>());
+        println!(
+            "{} processes, e.g. {:?}",
+            procs.len(),
+            procs.iter().take(3).collect::<Vec<_>>()
+        );
     }
 }

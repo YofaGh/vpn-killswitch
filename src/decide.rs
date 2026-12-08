@@ -2,7 +2,10 @@ use std::net::IpAddr;
 
 /// Entries are compared as parsed addresses, so IPv6 case and spacing don't matter.
 pub fn parse_whitelist(entries: &[String]) -> Vec<IpAddr> {
-    entries.iter().filter_map(|e| e.trim().parse().ok()).collect()
+    entries
+        .iter()
+        .filter_map(|e| e.trim().parse().ok())
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,7 +53,10 @@ impl Decider {
 
 /// A typed IP is accepted only if it is the IP we see right now (the "resolve" step).
 pub fn check_typed_ip(typed: &str, current: Result<IpAddr, String>) -> Result<IpAddr, String> {
-    let typed: IpAddr = typed.trim().parse().map_err(|_| "Not a valid IP address".to_string())?;
+    let typed: IpAddr = typed
+        .trim()
+        .parse()
+        .map_err(|_| "Not a valid IP address".to_string())?;
     let cur = current.map_err(|e| format!("Could not check your current IP: {e}"))?;
     if cur == typed {
         Ok(typed)
@@ -79,7 +85,10 @@ mod tests {
     #[test]
     fn whitelisted_ip_ok() {
         let mut d = Decider::default();
-        assert_eq!(d.step(&[ip("1.2.3.4")], Ok(ip("1.2.3.4"))), Verdict::Ok(ip("1.2.3.4")));
+        assert_eq!(
+            d.step(&[ip("1.2.3.4")], Ok(ip("1.2.3.4"))),
+            Verdict::Ok(ip("1.2.3.4"))
+        );
     }
     #[test]
     fn other_ip_kills_immediately() {
@@ -94,15 +103,27 @@ mod tests {
         let wl = parse_whitelist(&[" 2001:DB8::1 ".into(), "garbage".into()]);
         assert_eq!(wl, vec![ip("2001:db8::1")]);
         let mut d = Decider::default();
-        assert_eq!(d.step(&wl, Ok(ip("2001:db8::1"))), Verdict::Ok(ip("2001:db8::1")));
+        assert_eq!(
+            d.step(&wl, Ok(ip("2001:db8::1"))),
+            Verdict::Ok(ip("2001:db8::1"))
+        );
     }
     #[test]
     fn one_failure_warns_two_kill() {
         let wl = [ip("1.2.3.4")];
         let mut d = Decider::default();
-        assert_eq!(d.step(&wl, err()), Verdict::Warn("IP lookup failed, retrying: timeout".into()));
-        assert_eq!(d.step(&wl, err()), Verdict::Kill("IP lookup failed: timeout".into()));
-        assert_eq!(d.step(&wl, err()), Verdict::Kill("IP lookup failed: timeout".into()));
+        assert_eq!(
+            d.step(&wl, err()),
+            Verdict::Warn("IP lookup failed, retrying: timeout".into())
+        );
+        assert_eq!(
+            d.step(&wl, err()),
+            Verdict::Kill("IP lookup failed: timeout".into())
+        );
+        assert_eq!(
+            d.step(&wl, err()),
+            Verdict::Kill("IP lookup failed: timeout".into())
+        );
     }
     #[test]
     fn success_resets_failures() {
@@ -114,7 +135,10 @@ mod tests {
     }
     #[test]
     fn typed_ip_invalid() {
-        assert_eq!(check_typed_ip("abc", Ok(ip("1.2.3.4"))), Err("Not a valid IP address".into()));
+        assert_eq!(
+            check_typed_ip("abc", Ok(ip("1.2.3.4"))),
+            Err("Not a valid IP address".into())
+        );
     }
     #[test]
     fn typed_ip_lookup_error() {
@@ -132,6 +156,9 @@ mod tests {
     }
     #[test]
     fn typed_ip_match() {
-        assert_eq!(check_typed_ip(" 1.2.3.4 ", Ok(ip("1.2.3.4"))), Ok(ip("1.2.3.4")));
+        assert_eq!(
+            check_typed_ip(" 1.2.3.4 ", Ok(ip("1.2.3.4"))),
+            Ok(ip("1.2.3.4"))
+        );
     }
 }

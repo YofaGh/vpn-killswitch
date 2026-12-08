@@ -49,7 +49,14 @@ mod tests {
         assert!(!log.push("12:00:06", "killed a.exe"));
         assert!(log.push("12:00:09", "VPN OK"));
         let lines: Vec<_> = log.lines().cloned().collect();
-        assert_eq!(lines, ["12:00:09  VPN OK", "12:00:03  killed a.exe", "12:00:00  VPN OK"]);
+        assert_eq!(
+            lines,
+            [
+                "12:00:09  VPN OK",
+                "12:00:03  killed a.exe",
+                "12:00:00  VPN OK"
+            ]
+        );
     }
 
     #[test]
@@ -59,15 +66,34 @@ mod tests {
             log.push("t", &i.to_string());
         }
         assert_eq!(log.lines().count(), MAX_LINES);
-        assert_eq!(log.lines().next().unwrap(), &format!("t  {}", MAX_LINES + 49));
+        assert_eq!(
+            log.lines().next().unwrap(),
+            &format!("t  {}", MAX_LINES + 49)
+        );
     }
 
     #[test]
     fn logs_state_changes_and_ip_changes_only() {
         assert!(status_changed(None, "ok", "VPN OK (1.2.3.4)"));
-        assert!(!status_changed(Some(("ok", "VPN OK (1.2.3.4)")), "ok", "VPN OK (1.2.3.4)"));
-        assert!(status_changed(Some(("ok", "VPN OK (1.2.3.4)")), "ok", "VPN OK (5.6.7.8)"));
-        assert!(status_changed(Some(("ok", "VPN OK (1.2.3.4)")), "off", "VPN OFF: x"));
-        assert!(!status_changed(Some(("warn", "retrying: a")), "warn", "retrying: b"));
+        assert!(!status_changed(
+            Some(("ok", "VPN OK (1.2.3.4)")),
+            "ok",
+            "VPN OK (1.2.3.4)"
+        ));
+        assert!(status_changed(
+            Some(("ok", "VPN OK (1.2.3.4)")),
+            "ok",
+            "VPN OK (5.6.7.8)"
+        ));
+        assert!(status_changed(
+            Some(("ok", "VPN OK (1.2.3.4)")),
+            "off",
+            "VPN OFF: x"
+        ));
+        assert!(!status_changed(
+            Some(("warn", "retrying: a")),
+            "warn",
+            "retrying: b"
+        ));
     }
 }

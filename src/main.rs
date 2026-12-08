@@ -6,8 +6,8 @@ mod eventlog;
 mod instance;
 mod kill;
 mod lookup;
-mod titlebar;
 mod proxy;
+mod titlebar;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -29,7 +29,9 @@ static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 fn to_model(items: &[String]) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(items.iter().map(SharedString::from).collect::<Vec<_>>()))
+    ModelRc::new(VecModel::from(
+        items.iter().map(SharedString::from).collect::<Vec<_>>(),
+    ))
 }
 
 thread_local! {
@@ -46,7 +48,9 @@ fn log_event(ui: &AppWindow, message: &str) {
     LOG.with(|log| {
         let mut log = log.borrow_mut();
         if log.push(&now_hms(), message) {
-            ui.set_log(ModelRc::new(VecModel::from(log.lines().map(SharedString::from).collect::<Vec<_>>())));
+            ui.set_log(ModelRc::new(VecModel::from(
+                log.lines().map(SharedString::from).collect::<Vec<_>>(),
+            )));
         }
     });
 }
@@ -60,7 +64,9 @@ fn program_rows(programs: &[Program]) -> Vec<ProgramRow> {
                 name: p.name.as_str().into(),
                 enabled: p.enabled,
                 children: p.children,
-                running: counts.get(&(p.name.to_lowercase(), p.children)).map_or(-1, |&n| n as i32),
+                running: counts
+                    .get(&(p.name.to_lowercase(), p.children))
+                    .map_or(-1, |&n| n as i32),
             })
             .collect()
     })
@@ -77,7 +83,10 @@ fn refresh_programs(ui: &AppWindow, programs: &[Program]) {
     let rows = program_rows(programs);
     let current = ui.get_programs();
     let same_list = current.row_count() == rows.len()
-        && current.iter().zip(&rows).all(|(old, new)| old.name == new.name);
+        && current
+            .iter()
+            .zip(&rows)
+            .all(|(old, new)| old.name == new.name);
     if same_list {
         // Update in place: replacing the model every few seconds would reset scrolling and clicks.
         for (i, row) in rows.into_iter().enumerate() {
@@ -99,7 +108,9 @@ fn update(ui: &AppWindow, shared: &Shared, change: impl FnOnce(&mut Config)) {
         c.clone()
     };
     if SAVE_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
-        ui.set_message("Settings file could not be read, so changes are not saved. Fix it and restart.".into());
+        ui.set_message(
+            "Settings file could not be read, so changes are not saved. Fix it and restart.".into(),
+        );
     } else if let Err(e) = config::save(&config::config_path(), &cfg) {
         ui.set_message(format!("Could not save settings: {e}").into());
     }
@@ -120,12 +131,16 @@ fn add_whitelist(ui: &AppWindow, shared: &Shared, ip: IpAddr) {
 }
 
 /// Look up the public IP off the UI thread, then run `then` back on it.
-fn lookup_then(ui: &AppWindow, then: impl FnOnce(AppWindow, Result<IpAddr, String>) + Send + 'static) {
+fn lookup_then(
+    ui: &AppWindow,
+    then: impl FnOnce(AppWindow, Result<IpAddr, String>) + Send + 'static,
+) {
     ui.set_message("Checking your current IP…".into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(|| lookup::public_ip(proxy::system_proxy().as_deref()))
-            .unwrap_or_else(|_| Err("internal error".into()));
+        let result =
+            std::panic::catch_unwind(|| lookup::public_ip(proxy::system_proxy().as_deref()))
+                .unwrap_or_else(|_| Err("internal error".into()));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_message(SharedString::new());
             then(ui, result);
@@ -176,7 +191,11 @@ fn verdict_status(verdict: &Verdict, protection: bool) -> (&'static str, String)
         Verdict::Warn(reason) => ("warn", reason.clone()),
         Verdict::Kill(reason) => ("off", format!("VPN OFF: {reason}")),
     };
-    if protection { (kind, text) } else { ("idle", format!("Paused · {text}")) }
+    if protection {
+        (kind, text)
+    } else {
+        ("idle", format!("Paused · {text}"))
+    }
 }
 
 /// Background loop: check, decide, kill, report. Never overlaps itself.
@@ -187,7 +206,11 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
         Err(e) => {
             // Without a process list nothing can be killed: say so loudly instead of looking protected.
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                show_status(&ui, "off", &format!("Cannot watch: failed to read processes ({e})"));
+                show_status(
+                    &ui,
+                    "off",
+                    &format!("Cannot watch: failed to read processes ({e})"),
+                );
             });
             return;
         }
@@ -197,8 +220,13 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
     loop {
         let mut killed_now: Option<String> = None;
         let (kind, mut text) = guarded(|| {
-            let whitelist = decide::parse_whitelist(&shared.lock().unwrap_or_else(|p| p.into_inner()).whitelist);
-            let verdict = decider.step(&whitelist, lookup::public_ip(proxy::system_proxy().as_deref()));
+            let whitelist = decide::parse_whitelist(
+                &shared.lock().unwrap_or_else(|p| p.into_inner()).whitelist,
+            );
+            let verdict = decider.step(
+                &whitelist,
+                lookup::public_ip(proxy::system_proxy().as_deref()),
+            );
             // Read the lists after the (slow) lookup, so a switch flipped meanwhile counts.
             let (programs, protection) = {
                 let c = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -218,18 +246,31 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared) {
             let me = std::process::id();
             let counts: HashMap<(String, bool), usize> = programs
                 .iter()
-                .map(|p| ((p.name.to_lowercase(), p.children), kill::targets(&procs, p, me).len()))
+                .map(|p| {
+                    (
+                        (p.name.to_lowercase(), p.children),
+                        kill::targets(&procs, p, me).len(),
+                    )
+                })
                 .collect();
             let shared = shared.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 COUNTS.with(|c| *c.borrow_mut() = counts);
-                let programs = shared.lock().unwrap_or_else(|p| p.into_inner()).programs.clone();
+                let programs = shared
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .programs
+                    .clone();
                 refresh_programs(&ui, &programs);
             });
             verdict_status(&verdict, protection)
         });
         let mut events = Vec::new();
-        if eventlog::status_changed(last_status.as_ref().map(|(k, t)| (*k, t.as_str())), kind, &text) {
+        if eventlog::status_changed(
+            last_status.as_ref().map(|(k, t)| (*k, t.as_str())),
+            kind,
+            &text,
+        ) {
             events.push(text.clone());
         }
         last_status = Some((kind, text.clone()));
@@ -295,8 +336,12 @@ fn show_window(ui: &AppWindow) {
 fn blend_titlebar_soon(ui: &AppWindow) {
     fn attempt(weak: slint::Weak<AppWindow>, tries_left: u32) {
         let Some(ui) = weak.upgrade() else { return };
-        if !titlebar::blend(ui.window(), ui.get_background_color(), ui.get_text_color()) && tries_left > 0 {
-            slint::Timer::single_shot(Duration::from_millis(50), move || attempt(weak, tries_left - 1));
+        if !titlebar::blend(ui.window(), ui.get_background_color(), ui.get_text_color())
+            && tries_left > 0
+        {
+            slint::Timer::single_shot(Duration::from_millis(50), move || {
+                attempt(weak, tries_left - 1)
+            });
         }
     }
     attempt(ui.as_weak(), 40);
@@ -328,7 +373,12 @@ fn build_tray(ui: &AppWindow) -> Result<tray_icon::TrayIcon, Box<dyn std::error:
     })));
     let weak = ui.as_weak();
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = e
+        {
             let _ = weak.upgrade_in_event_loop(|ui| {
                 show_window(&ui);
             });
@@ -350,7 +400,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let cfg = config::load(&config::config_path()).unwrap_or_else(|e| {
         SAVE_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
-        ui.set_message(format!("{e}. Changes won't be saved until it is fixed and the app restarted.").into());
+        ui.set_message(
+            format!("{e}. Changes won't be saved until it is fixed and the app restarted.").into(),
+        );
         Config::default()
     });
     refresh(&ui, &cfg);
@@ -362,12 +414,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let s = s.clone();
         let text = text.to_string();
         let ui = w.unwrap();
-        lookup_then(&ui, move |ui, current| match decide::check_typed_ip(&text, current) {
-            Ok(ip) => {
-                add_whitelist(&ui, &s, ip);
-                ui.set_ip_draft(SharedString::new());
+        lookup_then(&ui, move |ui, current| {
+            match decide::check_typed_ip(&text, current) {
+                Ok(ip) => {
+                    add_whitelist(&ui, &s, ip);
+                    ui.set_ip_draft(SharedString::new());
+                }
+                Err(msg) => ui.set_message(msg.into()),
             }
-            Err(msg) => ui.set_message(msg.into()),
         });
     });
 
@@ -419,7 +473,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_message(SharedString::new());
         let mut added = false;
         update(&ui, &s, |c| {
-            if !c.programs.iter().any(|p| p.name.to_lowercase() == name.to_lowercase()) {
+            if !c
+                .programs
+                .iter()
+                .any(|p| p.name.to_lowercase() == name.to_lowercase())
+            {
                 c.programs.push(Program::new(name.clone()));
                 added = true;
             }
@@ -442,7 +500,10 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
         if let Some(name) = name {
-            log_event(&ui, &format!("{name} {}", if on { "enabled" } else { "disabled" }));
+            log_event(
+                &ui,
+                &format!("{name} {}", if on { "enabled" } else { "disabled" }),
+            );
         }
     });
 
@@ -458,7 +519,10 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
         if let Some(name) = name {
-            log_event(&ui, &format!("{name}: kill children {}", if on { "on" } else { "off" }));
+            log_event(
+                &ui,
+                &format!("{name}: kill children {}", if on { "on" } else { "off" }),
+            );
         }
     });
 
@@ -467,9 +531,24 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_set_protection(move |on| {
         let ui = w.unwrap();
         update(&ui, &s, |c| c.protection = on);
-        log_event(&ui, if on { "Protection turned on" } else { "Protection turned off: nothing will be killed" });
+        log_event(
+            &ui,
+            if on {
+                "Protection turned on"
+            } else {
+                "Protection turned off: nothing will be killed"
+            },
+        );
         // The next check (a few seconds) brings the full status.
-        show_status(&ui, "idle", if on { "Protection on · checking…" } else { "Paused · checking…" });
+        show_status(
+            &ui,
+            "idle",
+            if on {
+                "Protection on · checking…"
+            } else {
+                "Paused · checking…"
+            },
+        );
     });
 
     let s = shared.clone();
@@ -521,7 +600,10 @@ mod tests {
         let (kind, text) = guarded(|| panic!("boom"));
         assert_eq!(kind, "off");
         assert!(text.starts_with("Watcher error"), "{text}");
-        assert_eq!(guarded(|| ("ok", "fine".into())), ("ok", "fine".to_string()));
+        assert_eq!(
+            guarded(|| ("ok", "fine".into())),
+            ("ok", "fine".to_string())
+        );
     }
 
     #[test]
@@ -532,8 +614,14 @@ mod tests {
         assert_eq!(kind, "idle");
         assert_eq!(text, "Paused · VPN OFF: IP 1.1.1.1 not in whitelist");
         let ok = Verdict::Ok("1.2.3.4".parse().unwrap());
-        assert_eq!(verdict_status(&ok, false), ("idle", "Paused · VPN OK (1.2.3.4)".to_string()));
-        assert_eq!(verdict_status(&ok, true), ("ok", "VPN OK (1.2.3.4)".to_string()));
+        assert_eq!(
+            verdict_status(&ok, false),
+            ("idle", "Paused · VPN OK (1.2.3.4)".to_string())
+        );
+        assert_eq!(
+            verdict_status(&ok, true),
+            ("ok", "VPN OK (1.2.3.4)".to_string())
+        );
     }
 
     #[test]
@@ -547,7 +635,10 @@ mod tests {
 
     #[test]
     fn tray_tooltip_fits_windows_limit() {
-        assert_eq!(tray_tooltip("VPN OK (1.2.3.4)"), "VPN Kill Switch: VPN OK (1.2.3.4)");
+        assert_eq!(
+            tray_tooltip("VPN OK (1.2.3.4)"),
+            "VPN Kill Switch: VPN OK (1.2.3.4)"
+        );
         let long = tray_tooltip(&"x".repeat(300));
         assert!(long.chars().count() <= 127 && long.ends_with('…'), "{long}");
     }
@@ -555,7 +646,10 @@ mod tests {
     #[test]
     fn kill_summary_formats() {
         assert_eq!(kill_summary(&kill::KillReport::default()), None);
-        let r = kill::KillReport { killed: vec!["a.exe".into()], failed: vec![] };
+        let r = kill::KillReport {
+            killed: vec!["a.exe".into()],
+            failed: vec![],
+        };
         assert_eq!(kill_summary(&r).as_deref(), Some("killed a.exe"));
     }
 
@@ -563,7 +657,10 @@ mod tests {
     fn kill_note_formats() {
         let empty = kill::KillReport::default();
         assert_eq!(kill_note(&empty, "12:00:00"), None);
-        let r = kill::KillReport { killed: vec!["a.exe".into(), "b.exe".into()], failed: vec!["c.exe".into()] };
+        let r = kill::KillReport {
+            killed: vec!["a.exe".into(), "b.exe".into()],
+            failed: vec!["c.exe".into()],
+        };
         assert_eq!(
             kill_note(&r, "12:00:00").as_deref(),
             Some("last kill 12:00:00: killed a.exe, b.exe; could not kill c.exe")

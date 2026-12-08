@@ -20,5 +20,5 @@ jobs:
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: vpn-killswitch-windows-x64
-          path: target/release/vpn-killswitch.exe
+          name: VPNKillSwitch
+          path: target/release/VPNKillSwitch.exe

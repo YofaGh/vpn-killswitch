@@ -7,7 +7,7 @@
   <a href="https://github.com/YofaGh/vpn-killswitch/releases/latest"><img src="https://img.shields.io/github/v/release/YofaGh/vpn-killswitch?color=2e9d4d" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078d4" alt="Windows 11">
   <img src="https://img.shields.io/badge/made%20with-Rust%20%2B%20Slint-dea584" alt="Rust and Slint">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/YofaGh/vpn-killswitch?color=blue" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/YofaGh/vpn-killswitch?color=blue" alt="Apache 2.0 license"></a>
 </p>
 
 A small Windows tray app that watches your public IP. When it isn't one of your VPN's exit IPs (the VPN dropped, the tunnel died, the proxy got switched off), it closes the programs you chose **before they keep talking on your real connection**.
@@ -35,7 +35,7 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 
 ## Download
 
-Get `vpn-killswitch-<version>-windows-x64.exe` from the [latest release](https://github.com/YofaGh/vpn-killswitch/releases/latest) and run it. It's portable: put it anywhere.
+Get `VPNKillSwitch.exe` from the [latest release](https://github.com/YofaGh/vpn-killswitch/releases/latest) and run it. It's portable: put it anywhere.
 
 > Windows SmartScreen may warn about an unsigned app. Choose **More info → Run anyway**, or build it yourself (below).
 
@@ -75,7 +75,7 @@ Needs [Rust](https://rustup.rs) (stable) on Windows.
 git clone https://github.com/YofaGh/vpn-killswitch
 cd vpn-killswitch
 cargo test
-cargo build --release   # target\release\vpn-killswitch.exe
+cargo build --release   # target\release\VPNKillSwitch.exe
 ```
 
 ## Releasing
@@ -87,8 +87,8 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-GitHub Actions runs the tests, builds the exe, and publishes a release with the exe and its SHA-256 checksum. Every push and pull request also runs formatting, clippy, the tests, and a release build.
+GitHub Actions runs the tests, builds `VPNKillSwitch.exe`, and publishes a release with the exe and its SHA-256 checksum. Every push and pull request also runs formatting, clippy, the tests, and a release build.
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)

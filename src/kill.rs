@@ -279,7 +279,7 @@ mod tests {
     fn never_targets_itself_or_invalid_entries() {
         let procs = [
             p(10, 1, 100, "app.exe"),
-            p(11, 10, 101, "vpn-killswitch.exe"),
+            p(11, 10, 101, "VPNKillSwitch.exe"),
             p(4, 0, 0, "explorer.exe"),
         ];
         assert_eq!(targets(&procs, &prog("app.exe", true), 11), vec![10]);

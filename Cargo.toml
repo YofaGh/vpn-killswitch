@@ -3,9 +3,13 @@ name = "vpn-killswitch"
 version = "0.1.0"
 edition = "2024"
 description = "Kills chosen Windows programs the moment your VPN drops."
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/YofaGh/vpn-killswitch"
 readme = "README.md"
+
+[[bin]]
+name = "VPNKillSwitch"
+path = "src/main.rs"
 
 [dependencies]
 raw-window-handle = "0.6"

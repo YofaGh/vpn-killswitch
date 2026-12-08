@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1f15"/>
+      <stop offset="0.55" stop-color="#151a17"/>
+      <stop offset="1" stop-color="#1c1c1c"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#2e9d4d" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#2e9d4d" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#ffffff" fill-opacity="0.06"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="320" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="320" rx="24" fill="url(#dots)"/>
+  <circle cx="230" cy="160" r="170" fill="url(#glow)"/>
+  <g transform="translate(150 70) scale(2.8)">
+    <path d="M32 4 L56 13 V30 C56 45 46 56 32 60 C18 56 8 45 8 30 V13 Z" fill="#2e9d4d"/>
+    <path d="M22 32 L29 39 L43 24" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g font-family="Segoe UI, Helvetica Neue, Arial, sans-serif">
+    <text x="430" y="150" font-size="68" font-weight="700" fill="#f3f3f3">VPN Kill Switch</text>
+    <text x="432" y="205" font-size="28" fill="#b9c4bd">Your VPN drops. Your chosen apps stop.</text>
+    <g font-size="18" fill="#8fd1a3">
+      <rect x="432" y="235" width="92" height="34" rx="17" fill="#2e9d4d" fill-opacity="0.18"/>
+      <text x="478" y="258" text-anchor="middle">Rust</text>
+      <rect x="536" y="235" width="92" height="34" rx="17" fill="#2e9d4d" fill-opacity="0.18"/>
+      <text x="582" y="258" text-anchor="middle">Slint</text>
+      <rect x="640" y="235" width="136" height="34" rx="17" fill="#2e9d4d" fill-opacity="0.18"/>
+      <text x="708" y="258" text-anchor="middle">Windows 11</text>
+      <rect x="788" y="235" width="196" height="34" rx="17" fill="#2e9d4d" fill-opacity="0.18"/>
+      <text x="886" y="258" text-anchor="middle">~30 MB · ~0% CPU</text>
+    </g>
+  </g>
+</svg>

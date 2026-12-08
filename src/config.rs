@@ -18,6 +18,8 @@ pub struct Config {
     pub trusted_dns: Vec<Provider>,
     /// Also kill when IPv6 reaches the internet through another provider than the VPN.
     pub ipv6_check: bool,
+    /// Check GitHub for a newer release on start and daily.
+    pub auto_update: bool,
 }
 
 /// A DNS provider, matched by its network (AS) number; the name is for display.
@@ -39,6 +41,7 @@ impl Default for Config {
             dns_check: false,
             trusted_dns: Vec::new(),
             ipv6_check: false,
+            auto_update: true,
         }
     }
 }
@@ -206,6 +209,7 @@ mod tests {
             theme: "light".into(),
             dns_check: true,
             ipv6_check: true,
+            auto_update: false,
             trusted_dns: vec![Provider {
                 asn: 13335,
                 name: "Cloudflare, Inc.".into(),
@@ -239,6 +243,13 @@ mod tests {
             std::fs::read(dir.path().join("config.json.bad")).unwrap(),
             bytes
         );
+    }
+
+    #[test]
+    fn auto_update_defaults_on() {
+        assert!(Config::default().auto_update);
+        let old: Config = serde_json::from_str(r#"{"protection": true}"#).unwrap();
+        assert!(old.auto_update);
     }
 
     #[test]

@@ -18,7 +18,8 @@ pub fn load(path: &Path) -> Config {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Config::default();
     };
-    serde_json::from_str(&text).unwrap_or_else(|_| {
+    // Windows tools (PowerShell 5, old Notepad) may write a UTF-8 BOM.
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|_| {
         let mut bad = path.as_os_str().to_owned();
         bad.push(".bad");
         let _ = std::fs::rename(path, bad);
@@ -57,6 +58,14 @@ mod tests {
         };
         save(&path, &cfg).unwrap();
         assert_eq!(load(&path), cfg);
+    }
+
+    #[test]
+    fn bom_file_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "\u{feff}{\"whitelist\":[\"1.2.3.4\"],\"programs\":[]}").unwrap();
+        assert_eq!(load(&path).whitelist, vec!["1.2.3.4".to_string()]);
     }
 
     #[test]

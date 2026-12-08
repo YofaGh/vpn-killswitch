@@ -47,3 +47,13 @@ mod tests {
         assert!(!m("notepad.exe", "telegram"));
     }
 }
+
+#[cfg(test)]
+mod live {
+    #[test]
+    #[ignore]
+    fn live_kill_ping() {
+        let mut sys = sysinfo::System::new().unwrap();
+        println!("{:?}", super::kill_matching(&mut sys, &["ping".into()]));
+    }
+}

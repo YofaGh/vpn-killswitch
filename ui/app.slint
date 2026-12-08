@@ -1,1 +1,108 @@
-export component AppWindow inherits Window { title: "VPN Kill Switch"; }
+import { Button, LineEdit, ListView, GroupBox, HorizontalBox, VerticalBox } from "std-widgets.slint";
+
+export component AppWindow inherits Window {
+    title: "VPN Kill Switch";
+    min-width: 720px;
+    min-height: 460px;
+
+    in property <[string]> whitelist;
+    in property <[string]> programs;
+    in property <string> status-text: "Starting…";
+    in property <string> status-kind: "idle"; // ok | off | idle | warn
+    in property <string> message;
+    in property <string> pending-ip;
+    in-out property <string> ip-draft <=> ip-input.text;
+    in-out property <string> program-draft <=> program-input.text;
+
+    callback add-ip(string);
+    callback add-current-ip();
+    callback confirm-add();
+    callback cancel-add();
+    callback remove-ip(int);
+    callback add-program(string);
+    callback remove-program(int);
+
+    VerticalBox {
+        HorizontalBox {
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                y: (parent.height - self.height) / 2;
+                background: status-kind == "ok" ? #2e9d4d : status-kind == "off" ? #d93a3a : status-kind == "warn" ? #e0a020 : #8a8a8a;
+            }
+            Text {
+                text: status-text;
+                font-size: 15px;
+                font-weight: 600;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+
+        HorizontalBox {
+            padding: 0;
+            GroupBox {
+                title: "Whitelist IPs";
+                horizontal-stretch: 1;
+                width: 50%;
+                VerticalBox {
+                    padding: 0;
+                    ListView {
+                        vertical-stretch: 1;
+                        min-height: 120px;
+                        for ip[i] in whitelist: HorizontalLayout {
+                            padding-left: 6px;
+                            spacing: 6px;
+                            Text { text: ip; vertical-alignment: center; horizontal-stretch: 1; }
+                            Button { text: "×"; clicked => { remove-ip(i); } }
+                        }
+                    }
+                    HorizontalBox {
+                        padding: 0;
+                        ip-input := LineEdit {
+                            placeholder-text: "IP shown on ipleak.net";
+                            accepted(t) => { add-ip(t); }
+                        }
+                        Button { text: "Add"; clicked => { add-ip(ip-input.text); } }
+                    }
+                    Button { text: "Add my current IP"; clicked => { add-current-ip(); } }
+                }
+            }
+            GroupBox {
+                title: "Programs to kill";
+                horizontal-stretch: 1;
+                width: 50%;
+                VerticalBox {
+                    padding: 0;
+                    ListView {
+                        vertical-stretch: 1;
+                        min-height: 120px;
+                        for name[i] in programs: HorizontalLayout {
+                            padding-left: 6px;
+                            spacing: 6px;
+                            Text { text: name; vertical-alignment: center; horizontal-stretch: 1; }
+                            Button { text: "×"; clicked => { remove-program(i); } }
+                        }
+                    }
+                    HorizontalBox {
+                        padding: 0;
+                        program-input := LineEdit {
+                            placeholder-text: "e.g. telegram.exe";
+                            accepted(t) => { add-program(t); }
+                        }
+                        Button { text: "Add"; clicked => { add-program(program-input.text); } }
+                    }
+                }
+            }
+        }
+
+        if pending-ip != "": HorizontalBox {
+            Text { text: "Add " + pending-ip + " to the whitelist?"; vertical-alignment: center; horizontal-stretch: 1; }
+            Button { text: "Yes"; primary: true; clicked => { confirm-add(); } }
+            Button { text: "No"; clicked => { cancel-add(); } }
+        }
+        if message != "": Text { text: message; wrap: word-wrap; color: #c0392b; }
+    }
+}

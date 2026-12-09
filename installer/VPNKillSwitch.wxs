@@ -41,6 +41,16 @@
       <ComponentRef Id="Shortcut" />
     </Feature>
 
+    <!-- A real uninstall (not an upgrade) also removes the admin helper service, if installed.
+         It runs the installed app, which still exists before RemoveFiles. -->
+    <CustomAction Id="RemoveHelper" FileKey="AppExe" ExeCommand="--remove-helper"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveHelper" Before="RemoveFiles">
+        REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
+    </InstallExecuteSequence>
+
     <!-- Offer to start the app on the last page. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start VPN Kill Switch" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />

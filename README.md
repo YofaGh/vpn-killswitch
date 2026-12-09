@@ -33,7 +33,7 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Protection switch** to pause killing while still watching, plus an on/off switch per program.
 - **Log** of kills, VPN drops and reconnects, and your changes.
 - **Pin on top**, a **settings page** with light, dark or auto theme, and a compact custom title bar.
-- **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No admin rights needed to run it (an MSI installer is optional), and no telemetry. The network calls are the IP checks and a daily update check and download from GitHub, which you can turn off.
+- **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No admin rights needed to run it (an MSI installer and the admin helper are optional), and no telemetry. The network calls are the IP checks and a daily update check and download from GitHub, which you can turn off.
 
 ## Install
 
@@ -113,7 +113,9 @@ You can also type an IP. The app only accepts it when it's the IP you have right
 
 The IP is looked up over IPv4 at `ipv4.ipleak.net`, with `api.ipify.org` as a fallback. When the system has a proxy set (v2rayN's proxy mode, or a manual proxy on Linux), the check goes through that proxy, the same way your browser does.
 
-**Limits worth knowing:** killing a process is not a firewall. A program can leak for up to about 3 seconds before it's closed. Programs running as administrator can't be killed unless you run this app as administrator too; the log shows "could not kill" when that happens.
+**Limits worth knowing:** killing a process is not a firewall. A program can leak for up to about 3 seconds before it's closed. Programs running as administrator can't be killed by the app alone; the log shows "could not kill" when that happens.
+
+**Admin helper (Windows):** to kill those programs, install the admin helper from **Settings → Admin helper** (the app also offers it the first time a kill fails). It is a small Windows service that asks for admin rights once, at install, and then kills only the programs on your list, never system processes. **Remove** in the same place uninstalls it, and uninstalling the MSI removes it too.
 
 ## Settings
 

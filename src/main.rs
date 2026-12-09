@@ -971,16 +971,20 @@ fn notify(title: &str, body: &str) {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: tray,
-            // shortcut: tray-icon numbers its icons from 1 and doesn't expose the id; we make
-            // exactly one. If that changes, Shell_NotifyIconW fails and nothing shows.
-            uID: 1,
             uFlags: NIF_INFO,
             dwInfoFlags: NIIF_WARNING | NIIF_RESPECT_QUIET_TIME,
             ..Default::default()
         };
         fill(&mut data.szInfoTitle, title);
         fill(&mut data.szInfo, body);
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        // tray-icon doesn't expose the icon's id (a counter it shares with other ids, so 2
+        // today). Its window holds only our icon, and a wrong id is just refused: try a few.
+        for id in 1..=16 {
+            data.uID = id;
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+                break;
+            }
+        }
     });
 }
 

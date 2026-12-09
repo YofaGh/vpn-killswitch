@@ -121,6 +121,9 @@ pub struct Proc {
     pub name: String,
     /// Linux cuts `name` to 15 characters; this is the full one when it was cut.
     pub long_name: Option<String>,
+    /// Full path of the exe, when the OS lets us read it (Block needs it).
+    #[allow(dead_code)] // until the protection loop blocks (Task 6)
+    pub exe: Option<std::path::PathBuf>,
 }
 
 /// The full program name when Linux cut `comm` to 15 characters: the file name of the
@@ -187,7 +190,7 @@ pub fn snapshot(sys: &mut sysinfo::System) -> Vec<Proc> {
         #[cfg(target_os = "linux")]
         sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
         #[cfg(not(target_os = "linux"))]
-        sysinfo::ProcessRefreshKind::nothing(),
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
     );
     sys.processes()
         .values()
@@ -199,6 +202,7 @@ pub fn snapshot(sys: &mut sysinfo::System) -> Vec<Proc> {
                 parent: p.parent().map(|pp| pp.as_u32()),
                 start: p.start_time(),
                 long_name: long_name(&name, cmd0.as_deref()),
+                exe: p.exe().map(std::path::Path::to_path_buf),
                 name,
             }
         })
@@ -302,6 +306,7 @@ mod tests {
             start: 1,
             name: "telegram-deskto".into(),
             long_name: Some("telegram-desktop".into()),
+            exe: None,
         };
         assert_eq!(targets(&[p], &Program::new("telegram-desktop"), 1), vec![5]);
     }
@@ -325,6 +330,7 @@ mod tests {
             start,
             name: name.into(),
             long_name: None,
+            exe: None,
         }
     }
     fn prog(name: &str, children: bool) -> Program {
@@ -332,6 +338,7 @@ mod tests {
             name: name.into(),
             enabled: true,
             children,
+            action: crate::config::Action::Kill,
         }
     }
 

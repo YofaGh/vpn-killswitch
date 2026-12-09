@@ -49,9 +49,10 @@ Both need admin rights: killing an elevated process, and changing Windows Firewa
 ### What Block does
 
 - The check loop decides "kill" exactly as today (`should_kill_any`). For Kill programs nothing changes. For Block programs it collects the full exe paths of the matching processes (`targets` → `sysinfo` `exe()`), deduplicated, and asks the helper to block each path not blocked yet.
+- **System and shared exes are never blocked (my call).** A rule applies to every process running that exe, so the app skips paths under `%SystemRoot%`, WebView2 (`msedgewebview2.exe`), and any name on the existing protected list. Children usually include such exes. Each skipped path gets one log line ("Not blocking cmd.exe: shared by the system").
 - A program that starts while blocked is caught on the next check and gets a rule then. This is the same window as a kill today.
 - A path that can't be read (the process is elevated and the app can't see its exe): the helper resolves it from the PID.
-- When the loop no longer decides "kill" (VPN back and no leaks), or protection is switched off, the app asks the helper to remove all of its rules.
+- **Lifting (my call):** blocks lift only when the IP verdict is `Ok` and no leak check reports a leak (the status is green), or when protection is switched off. They do **not** lift on `Warn` (a failed lookup still under the fail limit) or `Idle`, so a shaky connection doesn't flip rules off and on and leak in the gaps. The first check after start applies the same rule to rules left over from a crash.
 - **The status and the log** say "Blocked Telegram.exe" and "Restored internet for Telegram.exe", alongside the existing kill lines. The program row shows "blocked" while its rule exists.
 - **Quit and "Kill all and exit":** Quit lifts all blocks before exiting. "Kill all and exit" kills Block programs too: it's the explicit "make it stop" action.
 - **Tray:** a "Restore internet" item appears while any block is in place. It lifts all blocks. Blocks come back on the next check if the VPN is still down, so the item is for after the app is quit or the user has turned protection off.
@@ -67,8 +68,12 @@ Both need admin rights: killing an elevated process, and changing Windows Firewa
 - **Binary:** the same exe, started with `--helper`. Installing copies the running exe to `%ProgramData%\VPN Kill Switch\helper\VPNKillSwitch.exe`, a folder only admins can write to. The service never runs the user's copy, so the auto-update's in-place exe swap is unaffected, and a non-admin user can't replace the binary the service runs.
 - **Service:** name `VPNKillSwitchHelper`, display name "VPN Kill Switch helper", runs as LocalSystem, starts automatically, and restarts on failure. It is written with the `windows-sys` Services API (`StartServiceCtrlDispatcherW`, `RegisterServiceCtrlHandlerExW`), with no new crates.
 - **Install:** the app runs `ShellExecuteExW` with the `runas` verb on its own exe, with `--install-helper`. That elevated copy copies the exe, creates and starts the service, and exits with 0 or an error code. The app waits for it and reports the result. If the user declines UAC, the log shows "Helper not installed" and nothing else changes.
-- **Uninstall:** a "Remove helper" button in Settings (the same elevation, `--remove-helper`) lifts all blocks, stops and deletes the service, and deletes the folder. The MSI's uninstall also removes the service (WiX `ServiceControl` with `Remove="uninstall"` on `VPNKillSwitchHelper`).
+- **Uninstall:** a "Remove helper" button in Settings (the same elevation, `--remove-helper`) lifts all blocks, stops and deletes the service, and deletes the folder.
+- **MSI (my call):** MSI updates are major upgrades, which run the old product's uninstall, so a plain `ServiceControl Remove="uninstall"` would delete the helper on every update. Instead the MSI runs the helper copy's `--remove-helper` as a custom action only on a real uninstall (`REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`). Upgrades keep the helper. Uninstalling removes the service, its rules, and `%ProgramData%\VPN Kill Switch\helper`.
 - **Pipe:** `\\.\pipe\VPNKillSwitchHelper`. Its security descriptor allows SYSTEM and the interactive user. For each connection the helper checks the client with `GetNamedPipeClientProcessId` and requires the client's image name to be `VPNKillSwitch.exe`. One JSON request per line, one JSON reply per line (serde is already a dependency).
+- **Threat model (my call).** The client check stops accidents, not a determined local program: anything can be renamed `VPNKillSwitch.exe`. So the helper enforces its own limits and never trusts the request for safety:
+  - **Kill** only a process in the client's own session, never one owned by SYSTEM, LocalService or NetworkService, and only if its name passes `kill::validate` and isn't on the protected list. At worst a renamed program can kill the user's own elevated apps.
+  - **Block** only an absolute path to an existing `.exe` outside `%SystemRoot%`, minus the shared exes above. At worst a renamed program can cut one of the user's apps off until the VPN is green again.
 - **Requests** (protocol version 1, sent in every request):
   - `Hello` → the helper's protocol version and app version.
   - `Kill { pid }` → kills the PID only if its process image name matches one of the names in `names`, which the request carries. This stops the pipe from becoming a kill-anything service.
@@ -77,7 +82,7 @@ Both need admin rights: killing an elevated process, and changing Windows Firewa
   - `Unblock` → deletes all `VPN Kill Switch block` rules.
   - `Blocked` → lists the program paths of the existing rules.
   - Each reply is `Ok` or `Err { message }`.
-- **Version mismatch:** after the app updates itself, the helper is the older copy. Requests carry the protocol version. If it differs, Settings shows "Helper needs updating" and an Update button (same elevation, `--install-helper` reinstalls). The protocol is kept stable, so a plain app update doesn't usually need this.
+- **Version mismatch:** after the app updates itself, the helper is the older copy. (My call:) `Hello` returns the helper's app version. If it is older than the app's, Settings shows "Helper needs updating" with an Update button (same elevation, `--install-helper` reinstalls), and the message bar offers it once per new version. Until the user updates, the old helper keeps working as long as the protocol version matches. If the protocol differs, the app stops using the helper and says so in the Helper row.
 - **Settings:** a "Helper" row in Settings (Windows only): "Not installed" with an Install button, "Installed" with Remove, or "Needs updating" with Update. One line explains why it's there: "Kills programs that run as admin and blocks internet access, without asking each time".
 
 ### The helper offer
@@ -88,6 +93,10 @@ Both need admin rights: killing an elevated process, and changing Windows Firewa
 ### Kill through the helper
 
 - When the helper is installed, a kill that fails in `kill_matching` is retried as `Kill { pid, names }` through the helper. The report then lists it as killed, or as failed with the helper's message.
+
+## Assumed
+
+- One Windows user per machine runs the app (my call). Rules are machine-wide and share one name, so with two users signed in at once, one user's green status would lift the other's blocks. That case is out of scope.
 
 ## Left to the builder
 

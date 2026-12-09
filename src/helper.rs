@@ -1,6 +1,7 @@
 //! The admin helper: a LocalSystem service that kills programs the app can't.
 //! The app installs it once (one UAC prompt) and asks it over a named pipe.
 
+use crate::config::Program;
 use crate::helperproto::{
     EXE_NAME, Envelope, PIPE, PROTOCOL, Reply, Request, SERVICE, Target, decode, encode,
     kill_allowed,
@@ -9,6 +10,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -84,14 +86,17 @@ fn last_error(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
 }
 
+/// The Windows error code behind a failure, so the app (which can't see our output)
+/// can say why; 1 when there is none.
 fn exit_code(result: Result<(), String>) -> i32 {
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
+    let Err(e) = result else {
+        return 0;
+    };
+    eprintln!("{e}");
+    e.rsplit_once("(os error ")
+        .and_then(|(_, rest)| rest.strip_suffix(')')?.parse().ok())
+        .filter(|&code| code > 1)
+        .unwrap_or(1)
 }
 
 struct Handle(HANDLE);
@@ -175,7 +180,11 @@ fn set_state(state: SERVICE_STATUS_CURRENT_STATE) {
         dwWin32ExitCode: 0,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
-        dwWaitHint: 0,
+        dwWaitHint: if state == SERVICE_STOP_PENDING {
+            5000
+        } else {
+            0
+        },
     };
     let handle = STATUS_HANDLE.load(Ordering::SeqCst) as *mut c_void;
     unsafe { SetServiceStatus(handle, &status) };
@@ -273,29 +282,31 @@ fn serve() {
             std::thread::sleep(Duration::from_secs(1));
         };
         let current = std::mem::replace(&mut next, fresh);
-        if connected {
-            std::thread::spawn(move || serve_client(current));
+        // A few clients at once is plenty: the app sends one request at a time. More would
+        // let any program pile up idle threads in this service.
+        if connected && CLIENTS.fetch_add(1, Ordering::SeqCst) < MAX_CLIENTS {
+            std::thread::spawn(move || {
+                serve_client(current);
+                CLIENTS.fetch_sub(1, Ordering::SeqCst);
+            });
+        } else if connected {
+            CLIENTS.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
+
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CLIENTS: usize = 8;
 
 fn serve_client(pipe: File) {
     let mut pid = 0;
     if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
         return;
     }
-    let Some(process) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-        return;
-    };
-    let is_app = image_path(&process)
-        .and_then(|p| p.file_name().map(|n| n.eq_ignore_ascii_case(EXE_NAME)))
-        .unwrap_or(false);
+    // Any program the user runs may ask: kill_allowed is the limit, not the asker's name.
     let Some(session) = session_of(pid) else {
         return;
     };
-    if !is_app {
-        return;
-    }
     let mut reader = BufReader::new(&pipe);
     loop {
         let mut line = String::new();
@@ -332,7 +343,7 @@ fn answer(line: &str, client_session: u32) -> Reply {
     }
     let done = match env.request {
         Request::Hello => Ok(()),
-        Request::Kill { pid, names } => kill(pid, &names, client_session),
+        Request::Kill { pid, programs } => kill(pid, &programs, client_session),
     };
     match done {
         Ok(()) => Reply::Ok,
@@ -388,12 +399,32 @@ fn service_owner(process: &Handle) -> bool {
         .any(|kind| unsafe { IsWellKnownSid(sid, kind) } != 0)
 }
 
-fn kill(pid: u32, names: &[String], client_session: u32) -> Result<(), String> {
+/// The process list, scanned at most once a second: any program may ask, and a scan
+/// reads every process. A scan that doesn't show the target under its name is redone.
+fn processes(target: &Target) -> Result<Vec<crate::kill::Proc>, String> {
+    static LAST: Mutex<Option<(Instant, Vec<crate::kill::Proc>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, procs)) = last.as_ref() {
+        let listed = procs
+            .iter()
+            .any(|p| p.pid == target.pid && p.name.eq_ignore_ascii_case(&target.name));
+        if listed && at.elapsed() < Duration::from_secs(1) {
+            return Ok(procs.clone());
+        }
+    }
+    let mut sys = sysinfo::System::new().map_err(|e| e.to_string())?;
+    let procs = crate::kill::snapshot(&mut sys, true);
+    *last = Some((Instant::now(), procs.clone()));
+    Ok(procs)
+}
+
+fn kill(pid: u32, programs: &[Program], client_session: u32) -> Result<(), String> {
     // Holding the handle keeps the pid from being reused between the checks and the kill.
     let process = open_process(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
         .ok_or_else(|| last_error(&format!("Opening process {pid}")))?;
     let path = image_path(&process).ok_or_else(|| format!("Can't read process {pid}"))?;
     let target = Target {
+        pid,
         name: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -401,7 +432,7 @@ fn kill(pid: u32, names: &[String], client_session: u32) -> Result<(), String> {
         session: session_of(pid).ok_or_else(|| format!("Can't read process {pid}"))?,
         service_owner: service_owner(&process),
     };
-    kill_allowed(&target, client_session, names)?;
+    kill_allowed(&target, client_session, programs, &processes(&target)?)?;
     if unsafe { TerminateProcess(process.0, 1) } == 0 {
         return Err(last_error(&format!("Killing {}", target.name)));
     }
@@ -506,8 +537,18 @@ fn place_exe() -> Result<PathBuf, String> {
             return Err(last_error(&format!("Creating {}", dir.display())));
         }
     }
+    // Open the source first, sharing read only: while we hold it, nobody can rename it
+    // and put another file in its place for us to copy into a SYSTEM service.
+    // shortcut: a swap before this open (just after the UAC prompt) isn't caught; an exe
+    // in a folder only admins write (Program Files, the MSI's) is safe either way.
+    let mut from = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(&source)
+        .map_err(|e| format!("Opening {}: {e}", source.display()))?;
     let exe = helper_dir().join(EXE_NAME);
-    std::fs::copy(&source, &exe).map_err(|e| format!("Copying to {}: {e}", exe.display()))?;
+    let copied = File::create(&exe).and_then(|mut to| std::io::copy(&mut from, &mut to));
+    copied.map_err(|e| format!("Copying to {}: {e}", exe.display()))?;
     Ok(exe)
 }
 
@@ -650,6 +691,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exit_code_carries_os_error() {
+        assert_eq!(exit_code(Ok(())), 0);
+        let denied = format!("Creating X: {}", std::io::Error::from_raw_os_error(5));
+        assert_eq!(exit_code(Err(denied)), 5);
+        assert_eq!(exit_code(Err("Run it from the installed app".into())), 1);
+    }
+
+    #[test]
     fn helper_lines_answer() {
         let hello = encode(&Envelope {
             protocol: 999,
@@ -666,7 +715,7 @@ mod tests {
             protocol: 999,
             request: Request::Kill {
                 pid: 1,
-                names: vec!["telegram".into()],
+                programs: vec![Program::new("telegram")],
             },
         });
         assert_eq!(
@@ -681,7 +730,7 @@ mod tests {
             protocol: PROTOCOL,
             request: Request::Kill {
                 pid: std::process::id(),
-                names: vec!["telegram".into()],
+                programs: vec![Program::new("telegram")],
             },
         });
         let reply = answer(&me, session_of(std::process::id()).unwrap());

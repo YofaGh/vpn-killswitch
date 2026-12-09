@@ -106,7 +106,7 @@ pub fn elevate(flag: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_HIDE};
 
     let exe = std::env::current_exe().map_err(|e| format!("Finding this program: {e}"))?;
     let (file, verb, params) = (
@@ -117,6 +117,8 @@ pub fn elevate(flag: &str) -> Result<(), String> {
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        // The user just clicked in our window: owning the prompt brings it to the front.
+        hwnd: unsafe { GetForegroundWindow() },
         lpVerb: verb.as_ptr(),
         lpFile: file.as_ptr(),
         lpParameters: params.as_ptr(),
@@ -143,9 +145,20 @@ pub fn elevate(flag: &str) -> Result<(), String> {
         CloseHandle(info.hProcess);
     }
     if code != 0 {
-        return Err(format!("The helper setup failed (code {code})"));
+        return Err(setup_error(code));
     }
     Ok(())
+}
+
+/// The setup's exit code is a Windows error code when it has one (see helper::exit_code).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn setup_error(code: u32) -> String {
+    if code <= 1 {
+        return format!("The helper setup failed (code {code})");
+    }
+    let reason = std::io::Error::from_raw_os_error(code as i32).to_string();
+    let reason = reason.split(" (os error").next().unwrap_or_default().trim();
+    format!("The helper setup failed: {reason}")
 }
 
 #[cfg(test)]
@@ -166,24 +179,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows' wording for its error codes; the helper is Windows-only
+    fn setup_failure_says_why() {
+        assert_eq!(setup_error(5), "The helper setup failed: Access is denied.");
+        assert_eq!(setup_error(1), "The helper setup failed (code 1)");
+    }
+
+    #[test]
     fn helper_state_from_hello() {
         assert_eq!(state_from(None, "0.4.0"), HelperState::Missing);
         assert_eq!(
-            state_from(Some((1, "0.4.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL, "0.4.0".into())), "0.4.0"),
             HelperState::Ready
         );
         assert_eq!(
-            state_from(Some((1, "0.3.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL, "0.3.0".into())), "0.4.0"),
             HelperState::NeedsUpdate {
                 helper: "0.3.0".into()
             }
         );
         assert_eq!(
-            state_from(Some((2, "0.4.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL + 1, "0.4.0".into())), "0.4.0"),
             HelperState::Incompatible
         );
         assert_eq!(
-            state_from(Some((1, "0.5.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL, "0.5.0".into())), "0.4.0"),
             HelperState::Ready
         );
     }

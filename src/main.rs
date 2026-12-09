@@ -784,6 +784,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
     let mut last_kill: Option<String> = None;
     let mut last_status: Option<(&'static str, String)> = None;
     let mut last_location: Option<lookup::Located> = None;
+    let mut last_alert: Option<std::time::Instant> = None;
     loop {
         let t = timing(&shared);
         decider.set_fail_limit(t.fail_limit);
@@ -816,7 +817,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             let v6 = V6_VERDICT.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let mut procs = kill::snapshot(&mut sys);
+            let mut procs = kill::snapshot(&mut sys, kill::wants_packages(&programs));
             if should_kill_any(&verdict, &[&dns, &v6], protection) {
                 #[allow(unused_mut)]
                 let mut report = kill::kill_matching(&sys, &procs, &programs);
@@ -833,7 +834,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 }
                 killed_now = kill_summary(&report);
                 if !report.killed.is_empty() {
-                    procs = kill::snapshot(&mut sys); // so the counts don't show what just died
+                    procs = kill::snapshot(&mut sys, kill::wants_packages(&programs)); // so the counts don't show what just died
                 }
             }
             let me = std::process::id();
@@ -862,6 +863,12 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 protection,
             )
         });
+        let alert = (eventlog::went_off(last_status.as_ref().map(|(k, _)| *k), kind)
+            && eventlog::alert_due(last_alert.map(|t| t.elapsed())))
+        .then(|| text.clone());
+        if alert.is_some() {
+            last_alert = Some(std::time::Instant::now());
+        }
         let mut events = Vec::new();
         if eventlog::status_changed(
             last_status.as_ref().map(|(k, t)| (*k, t.as_str())),
@@ -877,6 +884,9 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
         }
         let _ = weak.upgrade_in_event_loop(move |ui| {
             show_status(&ui, kind, &text, country.as_deref());
+            if let Some(alert) = &alert {
+                notify("VPN is off", alert);
+            }
             for e in &events {
                 log_event(&ui, e);
             }
@@ -888,15 +898,54 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
     }
 }
 
-/// Solid 16x16 square in the same colour as the window's status dot.
-fn tray_rgba(kind: &str) -> Vec<u8> {
-    let rgb: [u8; 3] = match kind {
-        "ok" => [0x2e, 0x9d, 0x4d],
-        "off" => [0xd9, 0x3a, 0x3a],
-        "warn" => [0xe0, 0xa0, 0x20],
-        _ => [0x8a, 0x8a, 0x8a],
+/// The app's shield in the status colour (as the window's status dot), with a mark of
+/// its own for each status, so it reads without colour too. Straight RGBA, `size` square.
+fn tray_rgba(kind: &str, size: u32) -> Vec<u8> {
+    let (fill, mark) = match kind {
+        "ok" => ("#2e9d4d", "M22 32 L29 39 L43 24"),
+        "off" => ("#d93a3a", "M25 25 L39 39 M39 25 L25 39"),
+        "warn" => ("#e0a020", "M32 20 V33 M32 43 V43.5"),
+        _ => ("#8a8a8a", "M23 32 H41"),
     };
-    [rgb[0], rgb[1], rgb[2], 0xff].repeat(16 * 16)
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+        <path d="M32 4 L56 13 V30 C56 45 46 56 32 60 C18 56 8 45 8 30 V13 Z" fill="{fill}"/>
+        <path d="{mark}" fill="none" stroke="#ffffff" stroke-width="7"
+            stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+    );
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
+        .expect("the tray icon's SVG is fixed");
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).expect("a non-zero size");
+    let scale = size as f32 / 64.0;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect()
+}
+
+/// The tray's icon size in pixels, so the icon is drawn sharp at any display scale.
+fn tray_size() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        (unsafe { GetSystemMetrics(SM_CXSMICON) }).clamp(16, 64) as u32
+    }
+    #[cfg(not(windows))]
+    32
+}
+
+fn tray_icon_for(kind: &str) -> Result<tray_icon::Icon, tray_icon::BadIcon> {
+    let size = tray_size();
+    tray_icon::Icon::from_rgba(tray_rgba(kind, size), size, size)
 }
 
 /// Windows cuts tray tooltips at 127 characters.
@@ -939,10 +988,61 @@ fn show_status(ui: &AppWindow, kind: &str, text: &str, flag: Option<&str>) {
     ui.set_status_text(text.into());
     TRAY.with(|tray| {
         if let Some(tray) = tray.borrow().as_ref() {
-            let _ = tray.set_icon(tray_icon::Icon::from_rgba(tray_rgba(kind), 16, 16).ok());
+            let _ = tray.set_icon(tray_icon_for(kind).ok());
             let _ = tray.set_tooltip(Some(tray_tooltip(text)));
         }
     });
+}
+
+/// A system notification. Windows: a balloon on our tray icon (Windows shows it as a
+/// toast). Linux: notify-send, if installed. UI thread only.
+#[cfg(windows)]
+fn notify(title: &str, body: &str) {
+    use windows_sys::Win32::UI::Shell::{
+        NIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
+    };
+    fn fill(dst: &mut [u16], s: &str) {
+        let n = dst.len() - 1; // keep the terminating 0
+        for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(n)) {
+            *d = c;
+        }
+    }
+    TRAY.with(|tray| {
+        let Some(tray) = tray.borrow().as_ref().map(|t| t.window_handle()) else {
+            return;
+        };
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: tray,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_WARNING | NIIF_RESPECT_QUIET_TIME,
+            ..Default::default()
+        };
+        fill(&mut data.szInfoTitle, title);
+        fill(&mut data.szInfo, body);
+        // tray-icon doesn't expose the icon's id (a counter it shares with other ids, so 2
+        // today). Its window holds only our icon, and a wrong id is just refused: try a few.
+        for id in 1..=16 {
+            data.uID = id;
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn notify(title: &str, body: &str) {
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args([
+        "--app-name=VPN Kill Switch",
+        "--urgency=critical",
+        title,
+        body,
+    ]);
+    // Wait off the UI thread so the child is reaped; a missing notify-send is fine.
+    std::thread::spawn(move || cmd.status());
 }
 
 /// Show the window with the blended title bar. UI thread only.
@@ -1200,11 +1300,11 @@ fn helper_retry(
     if !state.usable() {
         return Some(state);
     }
-    let names = helper_names(programs);
+    let programs = helper_programs(programs);
     kill::retry_failed(report, |pid| {
-        let names = names.clone();
+        let programs = programs.clone();
         matches!(
-            helperclient::request(Request::Kill { pid, names }),
+            helperclient::request(Request::Kill { pid, programs }),
             Ok(Reply::Ok)
         )
     });
@@ -1214,11 +1314,11 @@ fn helper_retry(
 /// The entries the helper may kill by: enabled and valid. The helper refuses a whole
 /// request with one bad name, so a stale entry mustn't ride along.
 #[cfg(any(windows, test))]
-fn helper_names(programs: &[Program]) -> Vec<String> {
+fn helper_programs(programs: &[Program]) -> Vec<Program> {
     programs
         .iter()
         .filter(|p| p.enabled && kill::validate(&p.name).is_ok())
-        .map(|p| p.name.clone())
+        .cloned()
         .collect()
 }
 
@@ -1341,7 +1441,7 @@ fn kill_all_and_exit(shared: &Shared, weak: slint::Weak<AppWindow>) {
         .clone();
     let failure = match sysinfo::System::new() {
         Ok(mut sys) => {
-            let procs = kill::snapshot(&mut sys);
+            let procs = kill::snapshot(&mut sys, kill::wants_packages(&programs));
             #[allow(unused_mut)]
             let mut report = kill::kill_matching(&sys, &procs, &programs);
             #[cfg(windows)]
@@ -1373,7 +1473,7 @@ fn build_tray(
     shared: Shared,
 ) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let show = MenuItem::new("Show", true, None);
     let kill_exit = MenuItem::new("Kill all and exit", true, None);
@@ -1418,7 +1518,7 @@ fn build_tray(
     Ok(TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip(tray_tooltip("Starting…"))
-        .with_icon(Icon::from_rgba(tray_rgba("idle"), 16, 16)?)
+        .with_icon(tray_icon_for("idle")?)
         .build()?)
 }
 
@@ -1902,6 +2002,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let (w, s) = (ui.as_weak(), shared.clone());
         ui.on_helper_remove(move || run_helper_setup(w.clone(), s.clone(), "--remove-helper"));
         let (w, s) = (ui.as_weak(), shared.clone());
+        ui.on_settings_opened(move || {
+            let (w, s) = (w.clone(), s.clone());
+            std::thread::spawn(move || refresh_helper(w, s, false));
+        });
+        let (w, s) = (ui.as_weak(), shared.clone());
         ui.on_helper_offer_dismiss(move || {
             let ui = w.unwrap();
             if ui.get_helper_offer_action() == "Install helper" {
@@ -2013,11 +2118,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn helper_names_skip_bad_entries() {
+    fn helper_programs_skip_bad_entries() {
         let mut off = Program::new("off.exe");
         off.enabled = false;
         let programs = [Program::new("telegram"), Program::new("*e*"), off];
-        assert_eq!(helper_names(&programs), ["telegram"]);
+        assert_eq!(helper_programs(&programs), [Program::new("telegram")]);
     }
 
     #[test]
@@ -2276,12 +2381,45 @@ mod tests {
     }
 
     #[test]
-    fn tray_colour_follows_status() {
-        assert_eq!(&tray_rgba("ok")[..4], &[0x2e, 0x9d, 0x4d, 0xff]);
-        assert_eq!(&tray_rgba("off")[..4], &[0xd9, 0x3a, 0x3a, 0xff]);
-        assert_eq!(&tray_rgba("warn")[..4], &[0xe0, 0xa0, 0x20, 0xff]);
-        assert_eq!(&tray_rgba("idle")[..4], &[0x8a, 0x8a, 0x8a, 0xff]);
-        assert_eq!(tray_rgba("ok").len(), 16 * 16 * 4);
+    fn tray_icon_is_a_shield_in_the_status_colour() {
+        let px = |img: &[u8], size: usize, x: usize, y: usize| {
+            let i = (y * size + x) * 4;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        for size in [16, 24, 32] {
+            for (kind, rgb) in [
+                ("ok", [0x2e, 0x9d, 0x4d]),
+                ("off", [0xd9, 0x3a, 0x3a]),
+                ("warn", [0xe0, 0xa0, 0x20]),
+                ("idle", [0x8a, 0x8a, 0x8a]),
+            ] {
+                let img = tray_rgba(kind, size);
+                assert_eq!(img.len(), size as usize * size as usize * 4);
+                let s = size as usize;
+                // Outside the shield: clear. Its upper left, clear of the mark: the colour.
+                assert_eq!(px(&img, s, 0, s - 1)[3], 0, "{kind} {size}");
+                assert_eq!(
+                    px(&img, s, s / 4, s / 4),
+                    [rgb[0], rgb[1], rgb[2], 0xff],
+                    "{kind} {size}"
+                );
+            }
+        }
+        // Each status has its own mark, not just its own colour.
+        let marks: Vec<Vec<u8>> = ["ok", "off", "warn", "idle"]
+            .iter()
+            .map(|k| {
+                tray_rgba(k, 32)
+                    .chunks(4)
+                    .map(|p| (p[0] == 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        for i in 0..marks.len() {
+            for j in i + 1..marks.len() {
+                assert_ne!(marks[i], marks[j]);
+            }
+        }
     }
 
     #[test]

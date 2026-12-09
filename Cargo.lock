@@ -5109,6 +5109,7 @@ version = "0.3.0"
 dependencies = [
  "libc",
  "raw-window-handle",
+ "resvg",
  "serde",
  "serde_json",
  "sha2",

@@ -253,7 +253,7 @@ export component AppWindow inherits Window {
     in property <image> status-flag;
     in property <bool> has-flag;
     in property <string> message;
-    in property <[string]> log; // newest first
+    in property <[string]> log; // oldest first
     in property <string> pending-ip;
     in-out property <bool> settings-open: false;
     in-out property <bool> dns-check: false;
@@ -310,6 +310,8 @@ export component AppWindow inherits Window {
     callback helper-install();
     callback helper-remove();
     callback helper-offer-dismiss();
+    callback settings-opened();
+    changed settings-open => { if settings-open { settings-opened(); } }
     callback set-timing(string, int);
     callback reset-timing();
     in-out property <int> check-secs: 3;
@@ -665,6 +667,16 @@ export component AppWindow inherits Window {
                     clip: true;
                     if log.length == 0: Empty { text: "Nothing yet"; }
                     ListView {
+                        // Follow the newest line, at the bottom, unless scrolled up to read.
+                        property <bool> follow: true;
+                        changed content-y => {
+                            self.follow = self.content-y <= self.visible-height - self.content-height + 2px;
+                        }
+                        changed content-height => {
+                            if self.follow {
+                                self.content-y = min(0px, self.visible-height - self.content-height);
+                            }
+                        }
                         for line in log: Text {
                             text: line;
                             x: 8px;

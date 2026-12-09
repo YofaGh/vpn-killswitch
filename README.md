@@ -26,12 +26,13 @@ It works with any VPN client, including v2rayN and Happ in TUN or system-proxy m
 - **Watches every 3 seconds** and kills matching programs right away when the IP isn't whitelisted. A program reopened while the VPN is down gets killed again.
 - **Fails closed.** If the IP can't be checked twice in a row, that counts as "VPN off".
 - **Patterns.** `telegram.exe` matches exactly; `tele*` starts with, `*gram` ends with, `*telegram*` contains. Case doesn't matter, and `.exe` is optional.
-- **Whole process trees.** Tick *children* to also kill everything a program started.
+- **Whole process trees.** Tick *children* to also kill everything a program started. On Windows that includes processes Windows starts for the app, like the COM Surrogate behind its Explorer menu.
 - **Safe by design.** Patterns need at least 3 letters, nothing can match core system processes (Explorer, svchost, systemd, gnome-shell, plasmashell, …), and the app never kills itself. Each row shows how many processes it would kill *right now*.
 - **DNS leak check** (Settings, opt-in). Every 30 seconds it runs ipleak.net's DNS test the way your system resolves names. If a DNS server belongs to a provider you didn't trust, that's a leak and the programs are killed. Trust your VPN's DNS providers with one click while the VPN is on; they're matched by network (AS number), so providers that rotate server IPs don't cause false alarms.
 - **IPv6 leak check** (Settings, opt-in). The IP check is IPv4-only, so every 30 seconds the app also tries to reach `ipv6.ipleak.net` directly. If IPv6 works and comes from a different provider than your VPN's IPv4 exit, your real IPv6 is leaking and the programs are killed. No IPv6 at all counts as safe.
 - **Protection switch** to pause killing while still watching, plus an on/off switch per program.
 - **Log** of kills, VPN drops and reconnects, and your changes.
+- **Notification** when the VPN drops (a Windows notification; `notify-send` on Linux). Turn it off per app in the system's notification settings.
 - **Pin on top**, a **settings page** with light, dark or auto theme, and a compact custom title bar.
 - **Light on resources:** one small native exe, about 30 MB of RAM and near 0% CPU. No admin rights needed to run it (an MSI installer and the admin helper are optional), and no telemetry. The network calls are the IP checks and a daily update check and download from GitHub, which you can turn off.
 

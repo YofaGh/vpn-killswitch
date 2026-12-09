@@ -143,7 +143,7 @@ impl From<WhitelistFile> for WhitelistEntry {
 }
 
 /// A name or `*` pattern to kill, e.g. `telegram.exe` or `*telegram*`.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(from = "ProgramFile")]
 pub struct Program {
     pub name: String,

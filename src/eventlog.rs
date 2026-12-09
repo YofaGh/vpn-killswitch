@@ -6,7 +6,7 @@ const MAX_LINES: usize = 200;
 
 #[derive(Default)]
 pub struct EventLog {
-    /// Newest first, as "HH:MM:SS  message".
+    /// Oldest first, as "HH:MM:SS  message".
     lines: VecDeque<String>,
     last_message: String,
 }
@@ -19,14 +19,27 @@ impl EventLog {
             return false;
         }
         self.last_message = message.to_string();
-        self.lines.push_front(format!("{time}  {message}"));
-        self.lines.truncate(MAX_LINES);
+        self.lines.push_back(format!("{time}  {message}"));
+        if self.lines.len() > MAX_LINES {
+            self.lines.pop_front();
+        }
         true
     }
 
     pub fn lines(&self) -> impl Iterator<Item = &String> {
         self.lines.iter()
     }
+}
+
+/// Whether to tell the system the VPN went off: a change into "off", never the first
+/// status (an app started at login before the VPN connects shouldn't pop up).
+pub fn went_off(prev: Option<&str>, kind: &str) -> bool {
+    kind == "off" && prev.is_some_and(|p| p != "off")
+}
+
+/// A VPN that keeps dropping notifies at most once a minute.
+pub fn alert_due(since_last: Option<std::time::Duration>) -> bool {
+    since_last.is_none_or(|d| d >= std::time::Duration::from_secs(60))
 }
 
 /// Whether a new status is worth a log line: the state changed, or the VPN IP changed.
@@ -42,7 +55,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn newest_first_and_no_repeats() {
+    fn newest_last_and_no_repeats() {
         let mut log = EventLog::default();
         assert!(log.push("12:00:00", "VPN OK"));
         assert!(log.push("12:00:03", "killed a.exe"));
@@ -52,9 +65,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "12:00:09  VPN OK",
+                "12:00:00  VPN OK",
                 "12:00:03  killed a.exe",
-                "12:00:00  VPN OK"
+                "12:00:09  VPN OK"
             ]
         );
     }
@@ -67,9 +80,26 @@ mod tests {
         }
         assert_eq!(log.lines().count(), MAX_LINES);
         assert_eq!(
-            log.lines().next().unwrap(),
+            log.lines().last().unwrap(),
             &format!("t  {}", MAX_LINES + 49)
         );
+    }
+
+    #[test]
+    fn notifies_only_when_it_goes_off() {
+        assert!(went_off(Some("ok"), "off"));
+        assert!(went_off(Some("warn"), "off"));
+        assert!(!went_off(Some("off"), "off")); // still off: once is enough
+        assert!(!went_off(None, "off")); // started while off: no popup at login
+        assert!(!went_off(Some("off"), "ok"));
+    }
+
+    #[test]
+    fn alerts_at_most_once_a_minute() {
+        use std::time::Duration;
+        assert!(alert_due(None));
+        assert!(!alert_due(Some(Duration::from_secs(20)))); // a flapping VPN
+        assert!(alert_due(Some(Duration::from_secs(60))));
     }
 
     #[test]

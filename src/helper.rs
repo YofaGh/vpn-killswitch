@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -85,14 +86,17 @@ fn last_error(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
 }
 
+/// The Windows error code behind a failure, so the app (which can't see our output)
+/// can say why; 1 when there is none.
 fn exit_code(result: Result<(), String>) -> i32 {
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
+    let Err(e) = result else {
+        return 0;
+    };
+    eprintln!("{e}");
+    e.rsplit_once("(os error ")
+        .and_then(|(_, rest)| rest.strip_suffix(')')?.parse().ok())
+        .filter(|&code| code > 1)
+        .unwrap_or(1)
 }
 
 struct Handle(HANDLE);
@@ -176,7 +180,11 @@ fn set_state(state: SERVICE_STATUS_CURRENT_STATE) {
         dwWin32ExitCode: 0,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
-        dwWaitHint: 0,
+        dwWaitHint: if state == SERVICE_STOP_PENDING {
+            5000
+        } else {
+            0
+        },
     };
     let handle = STATUS_HANDLE.load(Ordering::SeqCst) as *mut c_void;
     unsafe { SetServiceStatus(handle, &status) };
@@ -274,11 +282,21 @@ fn serve() {
             std::thread::sleep(Duration::from_secs(1));
         };
         let current = std::mem::replace(&mut next, fresh);
-        if connected {
-            std::thread::spawn(move || serve_client(current));
+        // A few clients at once is plenty: the app sends one request at a time. More would
+        // let any program pile up idle threads in this service.
+        if connected && CLIENTS.fetch_add(1, Ordering::SeqCst) < MAX_CLIENTS {
+            std::thread::spawn(move || {
+                serve_client(current);
+                CLIENTS.fetch_sub(1, Ordering::SeqCst);
+            });
+        } else if connected {
+            CLIENTS.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
+
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CLIENTS: usize = 8;
 
 fn serve_client(pipe: File) {
     let mut pid = 0;
@@ -506,8 +524,18 @@ fn place_exe() -> Result<PathBuf, String> {
             return Err(last_error(&format!("Creating {}", dir.display())));
         }
     }
+    // Open the source first, sharing read only: while we hold it, nobody can rename it
+    // and put another file in its place for us to copy into a SYSTEM service.
+    // shortcut: a swap before this open (just after the UAC prompt) isn't caught; an exe
+    // in a folder only admins write (Program Files, the MSI's) is safe either way.
+    let mut from = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(&source)
+        .map_err(|e| format!("Opening {}: {e}", source.display()))?;
     let exe = helper_dir().join(EXE_NAME);
-    std::fs::copy(&source, &exe).map_err(|e| format!("Copying to {}: {e}", exe.display()))?;
+    let copied = File::create(&exe).and_then(|mut to| std::io::copy(&mut from, &mut to));
+    copied.map_err(|e| format!("Copying to {}: {e}", exe.display()))?;
     Ok(exe)
 }
 
@@ -648,6 +676,14 @@ pub fn remove() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_code_carries_os_error() {
+        assert_eq!(exit_code(Ok(())), 0);
+        let denied = format!("Creating X: {}", std::io::Error::from_raw_os_error(5));
+        assert_eq!(exit_code(Err(denied)), 5);
+        assert_eq!(exit_code(Err("Run it from the installed app".into())), 1);
+    }
 
     #[test]
     fn helper_lines_answer() {

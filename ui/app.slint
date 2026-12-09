@@ -310,6 +310,8 @@ export component AppWindow inherits Window {
     callback helper-install();
     callback helper-remove();
     callback helper-offer-dismiss();
+    callback settings-opened();
+    changed settings-open => { if settings-open { settings-opened(); } }
     callback set-timing(string, int);
     callback reset-timing();
     in-out property <int> check-secs: 3;

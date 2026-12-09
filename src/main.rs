@@ -1902,6 +1902,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let (w, s) = (ui.as_weak(), shared.clone());
         ui.on_helper_remove(move || run_helper_setup(w.clone(), s.clone(), "--remove-helper"));
         let (w, s) = (ui.as_weak(), shared.clone());
+        ui.on_settings_opened(move || {
+            let (w, s) = (w.clone(), s.clone());
+            std::thread::spawn(move || refresh_helper(w, s, false));
+        });
+        let (w, s) = (ui.as_weak(), shared.clone());
         ui.on_helper_offer_dismiss(move || {
             let ui = w.unwrap();
             if ui.get_helper_offer_action() == "Install helper" {

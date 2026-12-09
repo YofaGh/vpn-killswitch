@@ -169,21 +169,21 @@ mod tests {
     fn helper_state_from_hello() {
         assert_eq!(state_from(None, "0.4.0"), HelperState::Missing);
         assert_eq!(
-            state_from(Some((1, "0.4.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL, "0.4.0".into())), "0.4.0"),
             HelperState::Ready
         );
         assert_eq!(
-            state_from(Some((1, "0.3.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL, "0.3.0".into())), "0.4.0"),
             HelperState::NeedsUpdate {
                 helper: "0.3.0".into()
             }
         );
         assert_eq!(
-            state_from(Some((2, "0.4.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL + 1, "0.4.0".into())), "0.4.0"),
             HelperState::Incompatible
         );
         assert_eq!(
-            state_from(Some((1, "0.5.0".into())), "0.4.0"),
+            state_from(Some((PROTOCOL, "0.5.0".into())), "0.4.0"),
             HelperState::Ready
         );
     }

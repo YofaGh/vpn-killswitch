@@ -1200,11 +1200,11 @@ fn helper_retry(
     if !state.usable() {
         return Some(state);
     }
-    let names = helper_names(programs);
+    let programs = helper_programs(programs);
     kill::retry_failed(report, |pid| {
-        let names = names.clone();
+        let programs = programs.clone();
         matches!(
-            helperclient::request(Request::Kill { pid, names }),
+            helperclient::request(Request::Kill { pid, programs }),
             Ok(Reply::Ok)
         )
     });
@@ -1214,11 +1214,11 @@ fn helper_retry(
 /// The entries the helper may kill by: enabled and valid. The helper refuses a whole
 /// request with one bad name, so a stale entry mustn't ride along.
 #[cfg(any(windows, test))]
-fn helper_names(programs: &[Program]) -> Vec<String> {
+fn helper_programs(programs: &[Program]) -> Vec<Program> {
     programs
         .iter()
         .filter(|p| p.enabled && kill::validate(&p.name).is_ok())
-        .map(|p| p.name.clone())
+        .cloned()
         .collect()
 }
 
@@ -2013,11 +2013,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn helper_names_skip_bad_entries() {
+    fn helper_programs_skip_bad_entries() {
         let mut off = Program::new("off.exe");
         off.enabled = false;
         let programs = [Program::new("telegram"), Program::new("*e*"), off];
-        assert_eq!(helper_names(&programs), ["telegram"]);
+        assert_eq!(helper_programs(&programs), [Program::new("telegram")]);
     }
 
     #[test]

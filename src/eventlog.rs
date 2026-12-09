@@ -6,7 +6,7 @@ const MAX_LINES: usize = 200;
 
 #[derive(Default)]
 pub struct EventLog {
-    /// Newest first, as "HH:MM:SS  message".
+    /// Oldest first, as "HH:MM:SS  message".
     lines: VecDeque<String>,
     last_message: String,
 }
@@ -19,8 +19,10 @@ impl EventLog {
             return false;
         }
         self.last_message = message.to_string();
-        self.lines.push_front(format!("{time}  {message}"));
-        self.lines.truncate(MAX_LINES);
+        self.lines.push_back(format!("{time}  {message}"));
+        if self.lines.len() > MAX_LINES {
+            self.lines.pop_front();
+        }
         true
     }
 
@@ -42,7 +44,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn newest_first_and_no_repeats() {
+    fn newest_last_and_no_repeats() {
         let mut log = EventLog::default();
         assert!(log.push("12:00:00", "VPN OK"));
         assert!(log.push("12:00:03", "killed a.exe"));
@@ -52,9 +54,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "12:00:09  VPN OK",
+                "12:00:00  VPN OK",
                 "12:00:03  killed a.exe",
-                "12:00:00  VPN OK"
+                "12:00:09  VPN OK"
             ]
         );
     }
@@ -67,7 +69,7 @@ mod tests {
         }
         assert_eq!(log.lines().count(), MAX_LINES);
         assert_eq!(
-            log.lines().next().unwrap(),
+            log.lines().last().unwrap(),
             &format!("t  {}", MAX_LINES + 49)
         );
     }

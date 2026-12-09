@@ -253,7 +253,7 @@ export component AppWindow inherits Window {
     in property <image> status-flag;
     in property <bool> has-flag;
     in property <string> message;
-    in property <[string]> log; // newest first
+    in property <[string]> log; // oldest first
     in property <string> pending-ip;
     in-out property <bool> settings-open: false;
     in-out property <bool> dns-check: false;
@@ -667,6 +667,10 @@ export component AppWindow inherits Window {
                     clip: true;
                     if log.length == 0: Empty { text: "Nothing yet"; }
                     ListView {
+                        // Follow the newest line, at the bottom.
+                        changed viewport-height => {
+                            self.viewport-y = min(0px, self.visible-height - self.viewport-height);
+                        }
                         for line in log: Text {
                             text: line;
                             x: 8px;

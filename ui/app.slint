@@ -27,6 +27,7 @@ global Icons {
     out property <string> remove: "\u{E711}";
     out property <string> minus: "\u{E738}";
     out property <string> copy: "\u{E8C8}";
+    out property <string> open: "\u{E8E5}";
 }
 
 global Ink {
@@ -275,6 +276,8 @@ export component AppWindow inherits Window {
     callback remove-ip(int);
     callback set-ip-enabled(int, bool);
     callback add-program(string);
+    callback browse-program();
+    in property <bool> can-browse: true;
     callback remove-program(int);
     callback set-protection(bool);
     callback set-pinned(bool);
@@ -570,6 +573,13 @@ export component AppWindow inherits Window {
                         program-input := LineEdit {
                             placeholder-text: "telegram.exe or *telegram*";
                             accepted(t) => { add-program(t); }
+                        }
+                        if can-browse: IconButton {
+                            glyph: Icons.open;
+                            label: "Browse for a program";
+                            size: 32px;
+                            outlined: true;
+                            clicked => { browse-program(); }
                         }
                         IconButton {
                             glyph: Icons.add;

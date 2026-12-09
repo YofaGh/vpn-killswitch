@@ -1015,6 +1015,116 @@ fn wire_window_controls(ui: &AppWindow) {
     });
 }
 
+/// Adds a program by name, typed or picked. False when the name is rejected.
+fn add_program(ui: &AppWindow, shared: &Shared, text: &str) -> bool {
+    let name = text.trim().to_string();
+    if let Err(why) = kill::validate(&name) {
+        ui.set_message(why.into());
+        return false;
+    }
+    ui.set_message(SharedString::new());
+    let mut added = false;
+    update(ui, shared, |c| {
+        if !c
+            .programs
+            .iter()
+            .any(|p| p.name.to_lowercase() == name.to_lowercase())
+        {
+            c.programs.push(Program::new(name.clone()));
+            added = true;
+        }
+    });
+    if added {
+        log_event(ui, &format!("Added program {name}"));
+    }
+    true
+}
+
+/// File name of a picked path, from either OS's separators (zenity ends with a newline).
+fn picked_name(path: &str) -> Option<String> {
+    let name = path
+        .trim_end_matches(['\r', '\n'])
+        .rsplit(['\\', '/'])
+        .next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Windows: the standard Open dialog, modal to the window. Runs on the UI thread.
+#[cfg(windows)]
+fn pick_program(ui: &AppWindow, then: impl FnOnce(AppWindow, Option<String>) + Send + 'static) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let owner = match ui
+        .window()
+        .window_handle()
+        .window_handle()
+        .map(|h| h.as_raw())
+    {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as windows_sys::Win32::Foundation::HWND,
+        _ => std::ptr::null_mut(),
+    };
+    let filter = wide("Programs (*.exe)\0*.exe\0All files\0*.*\0\0");
+    let title = wide("Choose a program\0");
+    let mut file = vec![0u16; 32768];
+    // SAFETY: every pointer outlives the call; the struct is zeroed, then filled per the docs.
+    let picked = unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file.as_mut_ptr();
+        ofn.nMaxFile = file.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        GetOpenFileNameW(&mut ofn) != 0
+    };
+    let path = picked.then(|| {
+        let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+        String::from_utf16_lossy(&file[..len])
+    });
+    then(ui.clone_strong(), path);
+}
+
+/// Linux: zenity or kdialog on a worker thread; a non-zero exit is a cancel.
+#[cfg(not(windows))]
+fn pick_program(ui: &AppWindow, then: impl FnOnce(AppWindow, Option<String>) + Send + 'static) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let run = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let path = if on_path("zenity") {
+            run("zenity", &["--file-selection", "--title=Choose a program"])
+        } else {
+            run("kdialog", &["--getopenfilename"])
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| then(ui, path));
+    });
+}
+
+#[cfg(not(windows))]
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
+}
+
+/// Windows always has the Open dialog; Linux needs zenity or kdialog.
+fn can_browse() -> bool {
+    #[cfg(windows)]
+    return true;
+    #[cfg(not(windows))]
+    return on_path("zenity") || on_path("kdialog");
+}
+
 /// First run with a tray: move the icon out of the hidden `^` area, then never again.
 #[cfg(windows)]
 fn promote_tray_once(ui: &AppWindow, shared: &Shared) {
@@ -1190,6 +1300,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     ui.set_autostart(autostart::current().is_some());
     ui.set_autostart_label(autostart::LABEL.into());
+    ui.set_can_browse(can_browse());
     ui.set_update_status(format!("Version {VERSION}").into());
     let shared: Shared = Arc::new(Mutex::new(cfg));
 
@@ -1319,27 +1430,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let w = ui.as_weak();
     ui.on_add_program(move |text| {
         let ui = w.unwrap();
-        let name = text.trim().to_string();
-        if let Err(why) = kill::validate(&name) {
-            ui.set_message(why.into());
-            return;
+        if add_program(&ui, &s, &text) {
+            ui.set_program_draft(SharedString::new());
         }
-        ui.set_message(SharedString::new());
-        let mut added = false;
-        update(&ui, &s, |c| {
-            if !c
-                .programs
-                .iter()
-                .any(|p| p.name.to_lowercase() == name.to_lowercase())
-            {
-                c.programs.push(Program::new(name.clone()));
-                added = true;
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_browse_program(move || {
+        let s = s.clone();
+        pick_program(&w.unwrap(), move |ui, path| {
+            if let Some(name) = path.as_deref().and_then(picked_name) {
+                add_program(&ui, &s, &name);
             }
         });
-        if added {
-            log_event(&ui, &format!("Added program {name}"));
-        }
-        ui.set_program_draft(SharedString::new());
     });
 
     let s = shared.clone();
@@ -1768,6 +1872,20 @@ mod tests {
         );
         assert_eq!(apply_timing(&mut t, "nope", 1), None);
         assert_eq!((t.check_secs, t.fail_limit, t.leak_secs), (5, 5, 10));
+    }
+
+    #[test]
+    fn picked_path_to_name() {
+        assert_eq!(
+            picked_name(r"C:\Program Files\Telegram Desktop\Telegram.exe").as_deref(),
+            Some("Telegram.exe")
+        );
+        assert_eq!(
+            picked_name("/opt/apps/firefox\n").as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(picked_name(""), None);
+        assert_eq!(picked_name("\n"), None);
     }
 
     #[test]

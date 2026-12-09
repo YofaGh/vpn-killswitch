@@ -266,6 +266,11 @@ export component AppWindow inherits Window {
     in property <string> update-status; // "Version 0.2.0 · Up to date"
     in property <string> update-version; // "0.3.0"; empty = no banner
     in property <bool> update-notice-only; // self-built: link to the releases page instead
+    in property <bool> can-helper; // Windows: the admin helper exists
+    in property <string> helper-state: "missing"; // missing | ready | update | incompatible
+    in property <bool> helper-busy;
+    in property <string> helper-offer; // banner text; empty = none
+    in property <string> helper-offer-action; // "Install helper" | "Update"
     in-out property <string> ip-draft <=> ip-input.text;
     in-out property <string> program-draft <=> program-input.text;
 
@@ -302,6 +307,9 @@ export component AppWindow inherits Window {
     callback later-update();
     callback open-releases();
     callback kill-all-exit();
+    callback helper-install();
+    callback helper-remove();
+    callback helper-offer-dismiss();
     callback set-timing(string, int);
     callback reset-timing();
     in-out property <int> check-secs: 3;
@@ -617,6 +625,17 @@ export component AppWindow inherits Window {
                 if update-notice-only: Button { text: "Open releases page"; primary: true; clicked => { open-releases(); } }
                 if update-notice-only: Button { text: "Dismiss"; clicked => { later-update(); } }
             }
+            if helper-offer != "": HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: helper-offer;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+                Button { text: helper-offer-action; primary: true; enabled: !helper-busy; clicked => { helper-install(); } }
+                Button { text: "Not now"; clicked => { helper-offer-dismiss(); } }
+            }
             if message != "": Text {
                 text: message;
                 wrap: word-wrap;
@@ -727,6 +746,37 @@ export component AppWindow inherits Window {
                                 checked <=> root.autostart;
                                 accessible-label: autostart-label;
                                 toggled => { set-autostart(self.checked); }
+                            }
+                        }
+                    }
+
+                    if can-helper: VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "Admin helper"; }
+                        Text {
+                            text: "Kills programs that run as admin, without asking each time";
+                            wrap: word-wrap;
+                            color: Ink.secondary;
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            min-height: 32px; // keeps its height while the buttons hide
+                            Text {
+                                text: helper-busy ? "Working…"
+                                    : helper-state == "ready" ? "Installed"
+                                    : helper-state == "update" ? "Needs updating"
+                                    : helper-state == "incompatible" ? "From another version"
+                                    : "Not installed";
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            if !helper-busy && helper-state != "ready": TextButton {
+                                text: helper-state == "missing" ? "Install" : "Update";
+                                clicked => { helper-install(); }
+                            }
+                            if !helper-busy && helper-state != "missing": TextButton {
+                                text: "Remove";
+                                clicked => { helper-remove(); }
                             }
                         }
                     }

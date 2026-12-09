@@ -6,6 +6,12 @@ mod decide;
 mod dnsleak;
 mod eventlog;
 mod flags;
+#[cfg(windows)]
+mod helper;
+#[cfg(any(windows, test))]
+mod helperclient;
+#[cfg(any(windows, test))]
+mod helperproto;
 mod instance;
 mod ipv6leak;
 mod kill;
@@ -812,7 +818,16 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
             let v6 = V6_VERDICT.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let mut procs = kill::snapshot(&mut sys);
             if should_kill_any(&verdict, &[&dns, &v6], protection) {
-                let report = kill::kill_matching(&sys, &procs, &programs);
+                #[allow(unused_mut)]
+                let mut report = kill::kill_matching(&sys, &procs, &programs);
+                #[cfg(windows)]
+                if let Some(state) = helper_retry(&mut report, &programs)
+                    && !report.failed.is_empty()
+                {
+                    let shared = shared.clone();
+                    let _ = weak
+                        .upgrade_in_event_loop(move |ui| show_helper(&ui, &shared, &state, true));
+                }
                 if let Some(note) = kill_note(&report, &now_hms()) {
                     last_kill = Some(note);
                 }
@@ -1170,6 +1185,142 @@ fn promote_tray_once(ui: &AppWindow, shared: &Shared) {
     });
 }
 
+/// Kills the app couldn't do (the program runs as admin) go to the helper, when it's usable.
+/// Returns the helper state it read, or None when nothing failed.
+#[cfg(windows)]
+fn helper_retry(
+    report: &mut kill::KillReport,
+    programs: &[Program],
+) -> Option<helperclient::HelperState> {
+    use helperproto::{Reply, Request};
+    if report.failed_pids.is_empty() {
+        return None;
+    }
+    let state = helperclient::state();
+    if !state.usable() {
+        return Some(state);
+    }
+    let names = helper_names(programs);
+    kill::retry_failed(report, |pid| {
+        let names = names.clone();
+        matches!(
+            helperclient::request(Request::Kill { pid, names }),
+            Ok(Reply::Ok)
+        )
+    });
+    Some(state)
+}
+
+/// The entries the helper may kill by: enabled and valid. The helper refuses a whole
+/// request with one bad name, so a stale entry mustn't ride along.
+#[cfg(any(windows, test))]
+fn helper_names(programs: &[Program]) -> Vec<String> {
+    programs
+        .iter()
+        .filter(|p| p.enabled && kill::validate(&p.name).is_ok())
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// The banner offering the helper, if one is due: (text, button).
+#[cfg(any(windows, test))]
+fn helper_offer(
+    state: &helperclient::HelperState,
+    kill_failed: bool,
+    dismissed: bool,
+    offered_for: &str,
+) -> Option<(&'static str, &'static str)> {
+    use helperclient::HelperState::*;
+    match state {
+        Missing if kill_failed && !dismissed => Some((
+            "Some programs need admin rights to kill. The admin helper kills them without asking each time.",
+            "Install helper",
+        )),
+        NeedsUpdate { .. } | Incompatible if offered_for != VERSION => {
+            Some(("The admin helper needs updating.", "Update"))
+        }
+        _ => None,
+    }
+}
+
+/// Show the helper's state in Settings, and the offer banner when one is due.
+#[cfg(windows)]
+fn show_helper(
+    ui: &AppWindow,
+    shared: &Shared,
+    state: &helperclient::HelperState,
+    kill_failed: bool,
+) {
+    use helperclient::HelperState::*;
+    ui.set_helper_state(
+        match state {
+            Missing => "missing",
+            Ready => "ready",
+            NeedsUpdate { .. } => "update",
+            Incompatible => "incompatible",
+        }
+        .into(),
+    );
+    let (dismissed, offered) = {
+        let c = shared.lock().unwrap_or_else(|p| p.into_inner());
+        (c.helper_offer_dismissed, c.helper_update_offered.clone())
+    };
+    if !ui.get_helper_offer().is_empty() || ui.get_helper_busy() {
+        return;
+    }
+    if let Some((text, action)) = helper_offer(state, kill_failed, dismissed, &offered) {
+        ui.set_helper_offer(text.into());
+        ui.set_helper_offer_action(action.into());
+        if action == "Update" {
+            update(ui, shared, |c| c.helper_update_offered = VERSION.into());
+        }
+    }
+}
+
+/// Read the helper's state off the UI thread, then show it.
+#[cfg(windows)]
+fn refresh_helper(weak: slint::Weak<AppWindow>, shared: Shared, kill_failed: bool) {
+    let state = helperclient::state();
+    let _ = weak.upgrade_in_event_loop(move |ui| show_helper(&ui, &shared, &state, kill_failed));
+}
+
+/// Install or remove the helper (one UAC prompt), then show the new state.
+#[cfg(windows)]
+fn run_helper_setup(weak: slint::Weak<AppWindow>, shared: Shared, flag: &'static str) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    ui.set_helper_busy(true);
+    ui.set_helper_offer(SharedString::new());
+    std::thread::spawn(move || {
+        let result = helperclient::elevate(flag);
+        let mut state = helperclient::state();
+        // The service opens its pipe a moment after it starts.
+        for _ in 0..15 {
+            if result.is_err()
+                || flag != "--install-helper"
+                || state != helperclient::HelperState::Missing
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            state = helperclient::state();
+        }
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_helper_busy(false);
+            match result {
+                Ok(()) if flag == "--install-helper" => log_event(&ui, "Admin helper installed"),
+                Ok(()) => log_event(&ui, "Admin helper removed"),
+                Err(e) => {
+                    ui.set_message(e.clone().into());
+                    log_event(&ui, &e);
+                }
+            }
+            show_helper(&ui, &shared, &state, false);
+        });
+    });
+}
+
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
 /// Why "Kill all and exit" must not exit: something it was told to kill still runs.
 fn kill_all_failure(report: &kill::KillReport) -> Option<String> {
@@ -1191,7 +1342,11 @@ fn kill_all_and_exit(shared: &Shared, weak: slint::Weak<AppWindow>) {
     let failure = match sysinfo::System::new() {
         Ok(mut sys) => {
             let procs = kill::snapshot(&mut sys);
-            kill_all_failure(&kill::kill_matching(&sys, &procs, &programs))
+            #[allow(unused_mut)]
+            let mut report = kill::kill_matching(&sys, &procs, &programs);
+            #[cfg(windows)]
+            let _ = helper_retry(&mut report, &programs);
+            kill_all_failure(&report)
         }
         Err(e) => Some(format!(
             "Could not read processes ({e}), so the app stays open"
@@ -1269,6 +1424,11 @@ fn build_tray(
 
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
+    // The admin helper's own modes run before anything else and never show a window.
+    #[cfg(windows)]
+    if let Some(code) = helper::dispatch(&args) {
+        std::process::exit(code);
+    }
     let updated = args.iter().any(|a| a == "--updated");
     // Started at login: stay in the tray.
     let hidden = args.iter().any(|a| a == "--hidden");
@@ -1734,6 +1894,25 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    #[cfg(windows)]
+    {
+        ui.set_can_helper(true);
+        let (w, s) = (ui.as_weak(), shared.clone());
+        ui.on_helper_install(move || run_helper_setup(w.clone(), s.clone(), "--install-helper"));
+        let (w, s) = (ui.as_weak(), shared.clone());
+        ui.on_helper_remove(move || run_helper_setup(w.clone(), s.clone(), "--remove-helper"));
+        let (w, s) = (ui.as_weak(), shared.clone());
+        ui.on_helper_offer_dismiss(move || {
+            let ui = w.unwrap();
+            if ui.get_helper_offer_action() == "Install helper" {
+                update(&ui, &s, |c| c.helper_offer_dismissed = true);
+            }
+            ui.set_helper_offer(SharedString::new());
+        });
+        let (w, s) = (ui.as_weak(), shared.clone());
+        std::thread::spawn(move || refresh_helper(w, s, false));
+    }
+
     let w = ui.as_weak();
     ui.on_check_update(move || {
         if !cfg!(target_arch = "x86_64") {
@@ -1834,6 +2013,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn helper_names_skip_bad_entries() {
+        let mut off = Program::new("off.exe");
+        off.enabled = false;
+        let programs = [Program::new("telegram"), Program::new("*e*"), off];
+        assert_eq!(helper_names(&programs), ["telegram"]);
+    }
+
+    #[test]
+    fn helper_offer_rules() {
+        use helperclient::HelperState::*;
+        let need = NeedsUpdate {
+            helper: "0.0.1".into(),
+        };
+        // missing: only after a failed kill, and never once dismissed
+        assert_eq!(helper_offer(&Missing, false, false, ""), None);
+        assert_eq!(
+            helper_offer(&Missing, true, false, "").map(|o| o.1),
+            Some("Install helper")
+        );
+        assert_eq!(helper_offer(&Missing, true, true, ""), None);
+        // outdated: once per app version
+        assert_eq!(
+            helper_offer(&need, false, false, "").map(|o| o.1),
+            Some("Update")
+        );
+        assert_eq!(
+            helper_offer(&Incompatible, false, false, "").map(|o| o.1),
+            Some("Update")
+        );
+        assert_eq!(helper_offer(&need, false, false, VERSION), None);
+        assert_eq!(helper_offer(&Ready, true, false, ""), None);
+    }
+
+    #[test]
     fn panicking_check_turns_red() {
         let (kind, text) = guarded(|| panic!("boom"));
         assert_eq!(kind, "off");
@@ -1870,11 +2083,13 @@ mod tests {
         let ok = kill::KillReport {
             killed: vec!["a.exe".into()],
             failed: vec![],
+            ..Default::default()
         };
         assert_eq!(kill_all_failure(&ok), None);
         let bad = kill::KillReport {
             killed: vec![],
             failed: vec!["b.exe".into()],
+            ..Default::default()
         };
         assert_eq!(
             kill_all_failure(&bad).as_deref(),
@@ -2085,6 +2300,7 @@ mod tests {
         let r = kill::KillReport {
             killed: vec!["a.exe".into()],
             failed: vec![],
+            ..Default::default()
         };
         assert_eq!(kill_summary(&r).as_deref(), Some("killed a.exe"));
     }
@@ -2096,6 +2312,7 @@ mod tests {
         let r = kill::KillReport {
             killed: vec!["a.exe".into(), "b.exe".into()],
             failed: vec!["c.exe".into()],
+            ..Default::default()
         };
         assert_eq!(
             kill_note(&r, "12:00:00").as_deref(),

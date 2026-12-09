@@ -209,6 +209,8 @@ pub fn snapshot(sys: &mut sysinfo::System) -> Vec<Proc> {
 pub struct KillReport {
     pub killed: Vec<String>,
     pub failed: Vec<String>,
+    /// Each process behind `failed`, for a second try through the admin helper.
+    pub failed_pids: Vec<(u32, String)>,
 }
 
 /// Kill what every enabled program targets in `procs` (from a fresh `snapshot`).
@@ -227,12 +229,12 @@ pub fn kill_matching(sys: &sysinfo::System, procs: &[Proc], programs: &[Program]
             continue;
         };
         let name = p.name().to_string_lossy().into_owned();
-        let list = if p.kill() {
-            &mut report.killed
+        if p.kill() {
+            report.killed.push(name);
         } else {
-            &mut report.failed
-        };
-        list.push(name);
+            report.failed.push(name.clone());
+            report.failed_pids.push((pid, name));
+        }
     }
     // Apps like Telegram run several processes with one name; show each name once.
     for list in [&mut report.killed, &mut report.failed] {
@@ -240,6 +242,22 @@ pub fn kill_matching(sys: &sysinfo::System, procs: &[Proc], programs: &[Program]
         list.dedup();
     }
     report
+}
+
+/// Try each failed kill again with `kill` (the admin helper); a name stays failed
+/// while any of its processes is still alive.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn retry_failed(report: &mut KillReport, mut kill: impl FnMut(u32) -> bool) {
+    let (done, left): (Vec<_>, Vec<_>) = std::mem::take(&mut report.failed_pids)
+        .into_iter()
+        .partition(|(pid, _)| kill(*pid));
+    report.killed.extend(done.into_iter().map(|(_, name)| name));
+    report.failed = left.iter().map(|(_, name)| name.clone()).collect();
+    report.failed_pids = left;
+    for list in [&mut report.killed, &mut report.failed] {
+        list.sort();
+        list.dedup();
+    }
 }
 
 #[cfg(test)]
@@ -304,6 +322,24 @@ mod tests {
             long_name: Some("telegram-desktop".into()),
         };
         assert_eq!(targets(&[p], &Program::new("telegram-desktop"), 1), vec![5]);
+    }
+
+    #[test]
+    fn helper_retry_moves_kills() {
+        let mut r = KillReport {
+            killed: vec!["a.exe".into()],
+            failed: vec!["b.exe".into(), "c.exe".into()],
+            failed_pids: vec![
+                (2, "b.exe".into()),
+                (3, "b.exe".into()),
+                (4, "c.exe".into()),
+            ],
+        };
+        retry_failed(&mut r, |pid| pid != 3);
+        assert_eq!(r.killed, ["a.exe", "b.exe", "c.exe"]);
+        // one b.exe process is still alive, so b.exe stays failed too
+        assert_eq!(r.failed, ["b.exe"]);
+        assert_eq!(r.failed_pids, [(3, "b.exe".to_string())]);
     }
 
     #[test]

@@ -9,6 +9,8 @@ mod flags;
 #[cfg(windows)]
 mod helper;
 #[cfg(any(windows, test))]
+mod helperclient;
+#[cfg(any(windows, test))]
 mod helperproto;
 mod instance;
 mod ipv6leak;

@@ -76,7 +76,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     }
 }
 
-fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
 

@@ -862,6 +862,8 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 protection,
             )
         });
+        let alert =
+            eventlog::went_off(last_status.as_ref().map(|(k, _)| *k), kind).then(|| text.clone());
         let mut events = Vec::new();
         if eventlog::status_changed(
             last_status.as_ref().map(|(k, t)| (*k, t.as_str())),
@@ -877,6 +879,9 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
         }
         let _ = weak.upgrade_in_event_loop(move |ui| {
             show_status(&ui, kind, &text, country.as_deref());
+            if let Some(alert) = &alert {
+                notify("VPN is off", alert);
+            }
             for e in &events {
                 log_event(&ui, e);
             }
@@ -943,6 +948,53 @@ fn show_status(ui: &AppWindow, kind: &str, text: &str, flag: Option<&str>) {
             let _ = tray.set_tooltip(Some(tray_tooltip(text)));
         }
     });
+}
+
+/// A system notification. Windows: a balloon on our tray icon (Windows shows it as a
+/// toast). Linux: notify-send, if installed. UI thread only.
+#[cfg(windows)]
+fn notify(title: &str, body: &str) {
+    use windows_sys::Win32::UI::Shell::{
+        NIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
+    };
+    fn fill(dst: &mut [u16], s: &str) {
+        let n = dst.len() - 1; // keep the terminating 0
+        for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(n)) {
+            *d = c;
+        }
+    }
+    TRAY.with(|tray| {
+        let Some(tray) = tray.borrow().as_ref().map(|t| t.window_handle()) else {
+            return;
+        };
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: tray,
+            // shortcut: tray-icon numbers its icons from 1 and doesn't expose the id; we make
+            // exactly one. If that changes, Shell_NotifyIconW fails and nothing shows.
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_WARNING | NIIF_RESPECT_QUIET_TIME,
+            ..Default::default()
+        };
+        fill(&mut data.szInfoTitle, title);
+        fill(&mut data.szInfo, body);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    });
+}
+
+#[cfg(not(windows))]
+fn notify(title: &str, body: &str) {
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args([
+        "--app-name=VPN Kill Switch",
+        "--urgency=critical",
+        title,
+        body,
+    ]);
+    // Wait off the UI thread so the child is reaped; a missing notify-send is fine.
+    std::thread::spawn(move || cmd.status());
 }
 
 /// Show the window with the blended title bar. UI thread only.

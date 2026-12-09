@@ -668,8 +668,8 @@ export component AppWindow inherits Window {
                     if log.length == 0: Empty { text: "Nothing yet"; }
                     ListView {
                         // Follow the newest line, at the bottom.
-                        changed viewport-height => {
-                            self.viewport-y = min(0px, self.visible-height - self.viewport-height);
+                        changed content-height => {
+                            self.content-y = min(0px, self.visible-height - self.content-height);
                         }
                         for line in log: Text {
                             text: line;

@@ -31,6 +31,12 @@ impl EventLog {
     }
 }
 
+/// Whether to tell the system the VPN went off: a change into "off", never the first
+/// status (an app started at login before the VPN connects shouldn't pop up).
+pub fn went_off(prev: Option<&str>, kind: &str) -> bool {
+    kind == "off" && prev.is_some_and(|p| p != "off")
+}
+
 /// Whether a new status is worth a log line: the state changed, or the VPN IP changed.
 pub fn status_changed(prev: Option<(&str, &str)>, kind: &str, text: &str) -> bool {
     match prev {
@@ -72,6 +78,15 @@ mod tests {
             log.lines().last().unwrap(),
             &format!("t  {}", MAX_LINES + 49)
         );
+    }
+
+    #[test]
+    fn notifies_only_when_it_goes_off() {
+        assert!(went_off(Some("ok"), "off"));
+        assert!(went_off(Some("warn"), "off"));
+        assert!(!went_off(Some("off"), "off")); // still off: once is enough
+        assert!(!went_off(None, "off")); // started while off: no popup at login
+        assert!(!went_off(Some("off"), "ok"));
     }
 
     #[test]

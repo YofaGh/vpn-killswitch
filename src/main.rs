@@ -952,6 +952,23 @@ fn blend_titlebar_soon(ui: &AppWindow) {
     attempt(ui.as_weak(), 40);
 }
 
+/// Minimize once the native window is on screen (Slint creates it when the loop starts).
+fn minimize_soon(weak: slint::Weak<AppWindow>, tries_left: u32) {
+    use slint::winit_030::WinitWindowAccessor;
+    let Some(ui) = weak.upgrade() else { return };
+    let shown = ui
+        .window()
+        .with_winit_window(|w| w.is_visible() == Some(true))
+        .unwrap_or(false);
+    if shown {
+        ui.window().with_winit_window(|w| w.set_minimized(true));
+    } else if tries_left > 0 {
+        slint::Timer::single_shot(Duration::from_millis(50), move || {
+            minimize_soon(weak, tries_left - 1)
+        });
+    }
+}
+
 /// Title bar buttons, dragging and edge resizing for the frameless window.
 fn wire_window_controls(ui: &AppWindow) {
     use slint::winit_030::{WinitWindowAccessor, winit::window::ResizeDirection};
@@ -1293,10 +1310,20 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     ui.set_auto_update(cfg.auto_update);
     // A moved portable copy: point the login entry at the exe that's running now.
+    // Release builds only, so a test copy never takes over the real entry.
+    #[cfg(not(debug_assertions))]
     if let Ok(exe) = std::env::current_exe()
-        && autostart::needs_rewrite(autostart::current().as_deref(), &exe)
+        && autostart::needs_rewrite(
+            autostart::current().as_deref(),
+            &exe,
+            std::path::Path::exists,
+        )
+        && autostart::enable(&exe).is_ok()
     {
-        let _ = autostart::enable(&exe);
+        log_event(
+            &ui,
+            &format!("{}: now starts {}", autostart::LABEL, exe.display()),
+        );
     }
     ui.set_autostart(autostart::current().is_some());
     ui.set_autostart_label(autostart::LABEL.into());
@@ -1795,7 +1822,8 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.show()?;
         blend_titlebar_soon(&ui);
         if hidden {
-            ui.window().set_minimized(true);
+            // The native window only exists once the loop runs; minimize it then.
+            minimize_soon(ui.as_weak(), 40);
         }
     }
     slint::run_event_loop_until_quit()

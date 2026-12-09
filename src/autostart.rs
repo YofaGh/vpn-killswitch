@@ -21,25 +21,60 @@ pub fn desktop_entry(exe: &Path) -> String {
     )
 }
 
-/// The login entry exists but starts another exe (a portable copy was moved).
-pub fn needs_rewrite(current: Option<&str>, exe: &Path) -> bool {
-    current.is_some_and(|c| c != run_value(exe))
+/// The exe a stored login command starts: the quoted part `run_value` wrote.
+#[cfg_attr(debug_assertions, allow(dead_code))] // used by release builds only
+pub fn stored_exe(command: &str) -> Option<std::path::PathBuf> {
+    let rest = command.strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].into())
+}
+
+/// The login entry starts an exe that no longer exists (a portable copy was moved).
+/// Another copy that still exists keeps its entry.
+#[cfg_attr(debug_assertions, allow(dead_code))] // used by release builds only
+pub fn needs_rewrite(current: Option<&str>, exe: &Path, exists: impl Fn(&Path) -> bool) -> bool {
+    current.is_some_and(|c| c != run_value(exe) && stored_exe(c).is_none_or(|old| !exists(&old)))
+}
+
+/// Task Manager's Startup tab turns an entry off in StartupApproved: bit 0 of the first byte.
+#[cfg(any(test, windows))]
+pub fn approved_off(value: &[u8]) -> bool {
+    value.first().is_some_and(|b| b & 1 == 1)
+}
+
+/// The Exec line of an autostart file, or None when the desktop has switched it off.
+#[cfg(any(test, not(windows)))]
+pub fn desktop_exec(text: &str) -> Option<String> {
+    let off = text
+        .lines()
+        .any(|l| l.trim() == "Hidden=true" || l.trim() == "X-GNOME-Autostart-enabled=false");
+    if off {
+        return None;
+    }
+    text.lines()
+        .find_map(|l| l.strip_prefix("Exec="))
+        .map(str::to_string)
 }
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const RUN_NAME: &str = "VPN Kill Switch";
+#[cfg(windows)]
+const APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-/// The stored login command, or None when the app doesn't start at login.
+/// The stored login command, or None when the app doesn't start at login
+/// (no entry, or turned off in Task Manager's Startup tab).
 #[cfg(windows)]
 pub fn current() -> Option<String> {
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(RUN_KEY)
-        .ok()?
-        .get_value(RUN_NAME)
-        .ok()
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let command = hkcu.open_subkey(RUN_KEY).ok()?.get_value(RUN_NAME).ok()?;
+    let off = hkcu
+        .open_subkey(APPROVED_KEY)
+        .and_then(|k| k.get_raw_value(RUN_NAME))
+        .is_ok_and(|v| approved_off(&v.bytes));
+    (!off).then_some(command)
 }
 
 #[cfg(windows)]
@@ -49,7 +84,14 @@ pub fn enable(exe: &Path) -> Result<(), String> {
         .create_subkey(RUN_KEY)
         .map_err(|e| format!("Could not open the startup list: {e}"))?;
     key.set_value(RUN_NAME, &run_value(exe))
-        .map_err(|e| format!("Could not add to startup: {e}"))
+        .map_err(|e| format!("Could not add to startup: {e}"))?;
+    // Clear a Task Manager "Disabled", or Windows would still skip it.
+    if let Ok(approved) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(APPROVED_KEY, winreg::enums::KEY_SET_VALUE)
+    {
+        let _ = approved.delete_value(RUN_NAME);
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -78,10 +120,7 @@ fn desktop_path() -> std::path::PathBuf {
 
 #[cfg(not(windows))]
 pub fn current() -> Option<String> {
-    let text = std::fs::read_to_string(desktop_path()).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("Exec="))
-        .map(str::to_string)
+    desktop_exec(&std::fs::read_to_string(desktop_path()).ok()?)
 }
 
 #[cfg(not(windows))]
@@ -139,13 +178,42 @@ mod tests {
         disable().unwrap(); // already gone still counts as success
     }
     #[test]
-    fn needs_rewrite_only_for_other_exe() {
+    fn needs_rewrite_only_when_stored_exe_is_gone() {
         let exe = Path::new(r"C:\Apps\VPNKillSwitch.exe");
-        assert!(!needs_rewrite(None, exe));
-        assert!(!needs_rewrite(Some(&run_value(exe)), exe));
-        assert!(needs_rewrite(
-            Some(r#""C:\Old\VPNKillSwitch.exe" --hidden"#),
-            exe
-        ));
+        let old = r#""C:\Old\VPNKillSwitch.exe" --hidden"#;
+        let gone = |_: &Path| false;
+        let there = |_: &Path| true;
+        assert!(!needs_rewrite(None, exe, gone));
+        assert!(!needs_rewrite(Some(&run_value(exe)), exe, gone));
+        assert!(needs_rewrite(Some(old), exe, gone));
+        // another copy that still exists keeps its entry
+        assert!(!needs_rewrite(Some(old), exe, there));
+    }
+    #[test]
+    fn stored_exe_reads_quoted_path() {
+        assert_eq!(
+            stored_exe(r#""C:\My Apps\VPNKillSwitch.exe" --hidden"#),
+            Some(std::path::PathBuf::from(r"C:\My Apps\VPNKillSwitch.exe"))
+        );
+        assert_eq!(stored_exe("garbage"), None);
+    }
+    #[test]
+    fn startup_approved_disabled_bit() {
+        assert!(!approved_off(&[]));
+        assert!(!approved_off(&[2, 0, 0, 0]));
+        assert!(!approved_off(&[6, 0, 0, 0]));
+        assert!(approved_off(&[3, 0, 0, 0]));
+        assert!(approved_off(&[7, 0, 0, 0]));
+    }
+    #[test]
+    fn desktop_exec_respects_off_switches() {
+        let on = "[Desktop Entry]\nExec=\"/a\" --hidden\nX-GNOME-Autostart-enabled=true\n";
+        assert_eq!(desktop_exec(on).as_deref(), Some("\"/a\" --hidden"));
+        assert_eq!(
+            desktop_exec(&on.replace("enabled=true", "enabled=false")),
+            None
+        );
+        assert_eq!(desktop_exec(&format!("{on}Hidden=true\n")), None);
+        assert!(desktop_exec(&format!("{on}Hidden=false\n")).is_some());
     }
 }

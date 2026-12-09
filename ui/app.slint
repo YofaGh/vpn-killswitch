@@ -260,6 +260,8 @@ export component AppWindow inherits Window {
     in property <[string]> trusted-dns; // "Cloudflare, Inc. · AS13335"
     in property <string> pending-dns;
     in-out property <bool> auto-update: true;
+    in-out property <bool> autostart;
+    in property <string> autostart-label: "Start with Windows";
     in property <string> update-status; // "Version 0.2.0 · Up to date"
     in property <string> update-version; // "0.3.0"; empty = no banner
     in property <bool> update-notice-only; // self-built: link to the releases page instead
@@ -291,6 +293,7 @@ export component AppWindow inherits Window {
     callback cancel-trust();
     callback remove-dns(int);
     callback set-auto-update(bool);
+    callback set-autostart(bool);
     callback check-update();
     callback install-update();
     callback later-update();
@@ -703,6 +706,19 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         spacing: 8px;
                         SectionLabel { text: "Updates"; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: autostart-label;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Switch {
+                                checked <=> root.autostart;
+                                accessible-label: autostart-label;
+                                toggled => { set-autostart(self.checked); }
+                            }
+                        }
                         HorizontalLayout {
                             spacing: 12px;
                             Text {

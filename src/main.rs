@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod config;
 mod decide;
 mod dnsleak;
@@ -1112,6 +1113,8 @@ fn build_tray(
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let updated = args.iter().any(|a| a == "--updated");
+    // Started at login: stay in the tray.
+    let hidden = args.iter().any(|a| a == "--hidden");
     // The update thread's initial `quiet`: the install failed, don't ask again right away.
     let later = args.iter().any(|a| a == "--update-later");
     let mut claimed = instance::claim();
@@ -1149,6 +1152,14 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_settings_open(true);
     }
     ui.set_auto_update(cfg.auto_update);
+    // A moved portable copy: point the login entry at the exe that's running now.
+    if let Ok(exe) = std::env::current_exe()
+        && autostart::needs_rewrite(autostart::current().as_deref(), &exe)
+    {
+        let _ = autostart::enable(&exe);
+    }
+    ui.set_autostart(autostart::current().is_some());
+    ui.set_autostart_label(autostart::LABEL.into());
     ui.set_update_status(format!("Version {VERSION}").into());
     let shared: Shared = Arc::new(Mutex::new(cfg));
 
@@ -1540,6 +1551,29 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_set_auto_update(move |on| update(&w.unwrap(), &s, |c| c.auto_update = on));
 
     let w = ui.as_weak();
+    ui.on_set_autostart(move |on| {
+        let ui = w.unwrap();
+        let result = if on {
+            std::env::current_exe()
+                .map_err(|e| format!("Could not find the app's exe: {e}"))
+                .and_then(|exe| autostart::enable(&exe))
+        } else {
+            autostart::disable()
+        };
+        match result {
+            Ok(()) => log_event(
+                &ui,
+                &format!("{} {}", autostart::LABEL, if on { "on" } else { "off" }),
+            ),
+            Err(e) => {
+                ui.set_autostart(!on);
+                ui.set_message(e.clone().into());
+                log_event(&ui, &e);
+            }
+        }
+    });
+
+    let w = ui.as_weak();
     ui.on_check_update(move || {
         if !cfg!(target_arch = "x86_64") {
             w.unwrap().set_update_status(
@@ -1620,8 +1654,14 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Closing the window only hides it; the loop (and protection) runs until tray Quit.
-    ui.show()?;
-    blend_titlebar_soon(&ui);
+    // A login start stays in the tray; with no tray it shows minimized so it can be found.
+    if !(hidden && TRAY_OK.load(std::sync::atomic::Ordering::Relaxed)) {
+        ui.show()?;
+        blend_titlebar_soon(&ui);
+        if hidden {
+            ui.window().set_minimized(true);
+        }
+    }
     slint::run_event_loop_until_quit()
 }
 

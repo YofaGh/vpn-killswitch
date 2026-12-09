@@ -119,6 +119,8 @@ The IP is looked up over IPv4 at `ipv4.ipleak.net`, with `api.ipify.org` as a fa
 
 Saved to `%APPDATA%\vpn-killswitch\config.json` on Windows, or `~/.config/vpn-killswitch/config.json` on Linux, after every change. A damaged file is set aside as `config.json.bad` instead of being overwritten.
 
+**Start with Windows** (**Start at login** on Linux) starts the app at login, hidden in the tray. It adds a `VPN Kill Switch` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, or `~/.config/autostart/vpn-killswitch.desktop` on Linux.
+
 ### Updates
 
 The app checks `https://api.github.com/repos/YofaGh/vpn-killswitch/releases/latest` 5 seconds after it starts, then every 24 hours, through the system proxy like the IP checks. Turn this off in **Settings → Updates** ("Check for updates automatically"). The **Check for updates** button there works either way.

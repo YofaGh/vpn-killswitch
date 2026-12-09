@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod config;
 mod decide;
 mod dnsleak;
@@ -11,6 +12,8 @@ mod kill;
 mod lookup;
 mod proxy;
 mod titlebar;
+#[cfg(any(windows, test))]
+mod trayvis;
 mod update;
 
 use std::collections::HashMap;
@@ -949,6 +952,23 @@ fn blend_titlebar_soon(ui: &AppWindow) {
     attempt(ui.as_weak(), 40);
 }
 
+/// Minimize once the native window is on screen (Slint creates it when the loop starts).
+fn minimize_soon(weak: slint::Weak<AppWindow>, tries_left: u32) {
+    use slint::winit_030::WinitWindowAccessor;
+    let Some(ui) = weak.upgrade() else { return };
+    let shown = ui
+        .window()
+        .with_winit_window(|w| w.is_visible() == Some(true))
+        .unwrap_or(false);
+    if shown {
+        ui.window().with_winit_window(|w| w.set_minimized(true));
+    } else if tries_left > 0 {
+        slint::Timer::single_shot(Duration::from_millis(50), move || {
+            minimize_soon(weak, tries_left - 1)
+        });
+    }
+}
+
 /// Title bar buttons, dragging and edge resizing for the frameless window.
 fn wire_window_controls(ui: &AppWindow) {
     use slint::winit_030::{WinitWindowAccessor, winit::window::ResizeDirection};
@@ -1009,6 +1029,144 @@ fn wire_window_controls(ui: &AppWindow) {
         } else {
             ui.window().set_minimized(true);
         }
+    });
+}
+
+/// Adds a program by name, typed or picked. False when the name is rejected.
+fn add_program(ui: &AppWindow, shared: &Shared, text: &str) -> bool {
+    let name = text.trim().to_string();
+    if let Err(why) = kill::validate(&name) {
+        ui.set_message(why.into());
+        return false;
+    }
+    ui.set_message(SharedString::new());
+    let mut added = false;
+    update(ui, shared, |c| {
+        if !c
+            .programs
+            .iter()
+            .any(|p| p.name.to_lowercase() == name.to_lowercase())
+        {
+            c.programs.push(Program::new(name.clone()));
+            added = true;
+        }
+    });
+    if added {
+        log_event(ui, &format!("Added program {name}"));
+    }
+    true
+}
+
+/// File name of a picked path, from either OS's separators (zenity ends with a newline).
+fn picked_name(path: &str) -> Option<String> {
+    let name = path
+        .trim_end_matches(['\r', '\n'])
+        .rsplit(['\\', '/'])
+        .next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Windows: the standard Open dialog, modal to the window. Runs on the UI thread.
+#[cfg(windows)]
+fn pick_program(ui: &AppWindow, then: impl FnOnce(AppWindow, Option<String>) + Send + 'static) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let owner = match ui
+        .window()
+        .window_handle()
+        .window_handle()
+        .map(|h| h.as_raw())
+    {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as windows_sys::Win32::Foundation::HWND,
+        _ => std::ptr::null_mut(),
+    };
+    let filter = wide("Programs (*.exe)\0*.exe\0All files\0*.*\0\0");
+    let title = wide("Choose a program\0");
+    let mut file = vec![0u16; 32768];
+    // SAFETY: every pointer outlives the call; the struct is zeroed, then filled per the docs.
+    let picked = unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file.as_mut_ptr();
+        ofn.nMaxFile = file.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        GetOpenFileNameW(&mut ofn) != 0
+    };
+    let path = picked.then(|| {
+        let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+        String::from_utf16_lossy(&file[..len])
+    });
+    then(ui.clone_strong(), path);
+}
+
+/// Linux: zenity or kdialog on a worker thread; a non-zero exit is a cancel.
+#[cfg(not(windows))]
+fn pick_program(ui: &AppWindow, then: impl FnOnce(AppWindow, Option<String>) + Send + 'static) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let run = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let path = if on_path("zenity") {
+            run("zenity", &["--file-selection", "--title=Choose a program"])
+        } else {
+            run("kdialog", &["--getopenfilename"])
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| then(ui, path));
+    });
+}
+
+#[cfg(not(windows))]
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
+}
+
+/// Windows always has the Open dialog; Linux needs zenity or kdialog.
+fn can_browse() -> bool {
+    #[cfg(windows)]
+    return true;
+    #[cfg(not(windows))]
+    return on_path("zenity") || on_path("kdialog");
+}
+
+/// First run with a tray: move the icon out of the hidden `^` area, then never again.
+#[cfg(windows)]
+fn promote_tray_once(ui: &AppWindow, shared: &Shared) {
+    if shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .tray_promoted
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let (weak, shared) = (ui.as_weak(), shared.clone());
+    std::thread::spawn(move || {
+        let outcome = trayvis::promote_once(&exe);
+        if outcome == trayvis::Outcome::NotYet {
+            return;
+        }
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            update(&ui, &shared, |c| c.tray_promoted = true);
+            if outcome == trayvis::Outcome::Promoted {
+                log_event(&ui, "Tray icon pinned to the taskbar");
+            }
+        });
     });
 }
 
@@ -1112,6 +1270,8 @@ fn build_tray(
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let updated = args.iter().any(|a| a == "--updated");
+    // Started at login: stay in the tray.
+    let hidden = args.iter().any(|a| a == "--hidden");
     // The update thread's initial `quiet`: the install failed, don't ask again right away.
     let later = args.iter().any(|a| a == "--update-later");
     let mut claimed = instance::claim();
@@ -1149,6 +1309,25 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_settings_open(true);
     }
     ui.set_auto_update(cfg.auto_update);
+    // A moved portable copy: point the login entry at the exe that's running now.
+    // Release builds only, so a test copy never takes over the real entry.
+    #[cfg(not(debug_assertions))]
+    if let Ok(exe) = std::env::current_exe()
+        && autostart::needs_rewrite(
+            autostart::current().as_deref(),
+            &exe,
+            std::path::Path::exists,
+        )
+        && autostart::enable(&exe).is_ok()
+    {
+        log_event(
+            &ui,
+            &format!("{}: now starts {}", autostart::LABEL, exe.display()),
+        );
+    }
+    ui.set_autostart(autostart::current().is_some());
+    ui.set_autostart_label(autostart::LABEL.into());
+    ui.set_can_browse(can_browse());
     ui.set_update_status(format!("Version {VERSION}").into());
     let shared: Shared = Arc::new(Mutex::new(cfg));
 
@@ -1278,27 +1457,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let w = ui.as_weak();
     ui.on_add_program(move |text| {
         let ui = w.unwrap();
-        let name = text.trim().to_string();
-        if let Err(why) = kill::validate(&name) {
-            ui.set_message(why.into());
-            return;
+        if add_program(&ui, &s, &text) {
+            ui.set_program_draft(SharedString::new());
         }
-        ui.set_message(SharedString::new());
-        let mut added = false;
-        update(&ui, &s, |c| {
-            if !c
-                .programs
-                .iter()
-                .any(|p| p.name.to_lowercase() == name.to_lowercase())
-            {
-                c.programs.push(Program::new(name.clone()));
-                added = true;
+    });
+
+    let s = shared.clone();
+    let w = ui.as_weak();
+    ui.on_browse_program(move || {
+        let s = s.clone();
+        pick_program(&w.unwrap(), move |ui, path| {
+            if let Some(name) = path.as_deref().and_then(picked_name) {
+                add_program(&ui, &s, &name);
             }
         });
-        if added {
-            log_event(&ui, &format!("Added program {name}"));
-        }
-        ui.set_program_draft(SharedString::new());
     });
 
     let s = shared.clone();
@@ -1540,6 +1712,29 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_set_auto_update(move |on| update(&w.unwrap(), &s, |c| c.auto_update = on));
 
     let w = ui.as_weak();
+    ui.on_set_autostart(move |on| {
+        let ui = w.unwrap();
+        let result = if on {
+            std::env::current_exe()
+                .map_err(|e| format!("Could not find the app's exe: {e}"))
+                .and_then(|exe| autostart::enable(&exe))
+        } else {
+            autostart::disable()
+        };
+        match result {
+            Ok(()) => log_event(
+                &ui,
+                &format!("{} {}", autostart::LABEL, if on { "on" } else { "off" }),
+            ),
+            Err(e) => {
+                ui.set_autostart(!on);
+                ui.set_message(e.clone().into());
+                log_event(&ui, &e);
+            }
+        }
+    });
+
+    let w = ui.as_weak();
     ui.on_check_update(move || {
         if !cfg!(target_arch = "x86_64") {
             w.unwrap().set_update_status(
@@ -1612,6 +1807,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let shown = true;
             if shown {
                 TRAY_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(windows)]
+                promote_tray_once(&ui, &shared);
             } else {
                 ui.set_message("No tray on this desktop: close minimizes instead".into());
             }
@@ -1620,8 +1817,15 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Closing the window only hides it; the loop (and protection) runs until tray Quit.
-    ui.show()?;
-    blend_titlebar_soon(&ui);
+    // A login start stays in the tray; with no tray it shows minimized so it can be found.
+    if !(hidden && TRAY_OK.load(std::sync::atomic::Ordering::Relaxed)) {
+        ui.show()?;
+        blend_titlebar_soon(&ui);
+        if hidden {
+            // The native window only exists once the loop runs; minimize it then.
+            minimize_soon(ui.as_weak(), 40);
+        }
+    }
     slint::run_event_loop_until_quit()
 }
 
@@ -1696,6 +1900,20 @@ mod tests {
         );
         assert_eq!(apply_timing(&mut t, "nope", 1), None);
         assert_eq!((t.check_secs, t.fail_limit, t.leak_secs), (5, 5, 10));
+    }
+
+    #[test]
+    fn picked_path_to_name() {
+        assert_eq!(
+            picked_name(r"C:\Program Files\Telegram Desktop\Telegram.exe").as_deref(),
+            Some("Telegram.exe")
+        );
+        assert_eq!(
+            picked_name("/opt/apps/firefox\n").as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(picked_name(""), None);
+        assert_eq!(picked_name("\n"), None);
     }
 
     #[test]

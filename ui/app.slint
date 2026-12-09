@@ -27,6 +27,7 @@ global Icons {
     out property <string> remove: "\u{E711}";
     out property <string> minus: "\u{E738}";
     out property <string> copy: "\u{E8C8}";
+    out property <string> open: "\u{E838}";
 }
 
 global Ink {
@@ -260,6 +261,8 @@ export component AppWindow inherits Window {
     in property <[string]> trusted-dns; // "Cloudflare, Inc. · AS13335"
     in property <string> pending-dns;
     in-out property <bool> auto-update: true;
+    in-out property <bool> autostart;
+    in property <string> autostart-label: "Start with Windows";
     in property <string> update-status; // "Version 0.2.0 · Up to date"
     in property <string> update-version; // "0.3.0"; empty = no banner
     in property <bool> update-notice-only; // self-built: link to the releases page instead
@@ -273,6 +276,8 @@ export component AppWindow inherits Window {
     callback remove-ip(int);
     callback set-ip-enabled(int, bool);
     callback add-program(string);
+    callback browse-program();
+    in property <bool> can-browse: true;
     callback remove-program(int);
     callback set-protection(bool);
     callback set-pinned(bool);
@@ -291,6 +296,7 @@ export component AppWindow inherits Window {
     callback cancel-trust();
     callback remove-dns(int);
     callback set-auto-update(bool);
+    callback set-autostart(bool);
     callback check-update();
     callback install-update();
     callback later-update();
@@ -568,6 +574,13 @@ export component AppWindow inherits Window {
                             placeholder-text: "telegram.exe or *telegram*";
                             accepted(t) => { add-program(t); }
                         }
+                        if can-browse: IconButton {
+                            glyph: Icons.open;
+                            label: "Browse for a program";
+                            size: 32px;
+                            outlined: true;
+                            clicked => { browse-program(); }
+                        }
                         IconButton {
                             glyph: Icons.add;
                             label: "Add program";
@@ -696,6 +709,24 @@ export component AppWindow inherits Window {
                                 text: "Dark";
                                 selected: theme == "dark";
                                 clicked => { theme = "dark"; apply-theme(); set-theme(theme); }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "Startup"; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: autostart-label;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Switch {
+                                checked <=> root.autostart;
+                                accessible-label: autostart-label;
+                                toggled => { set-autostart(self.checked); }
                             }
                         }
                     }

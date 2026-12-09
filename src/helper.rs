@@ -399,6 +399,25 @@ fn service_owner(process: &Handle) -> bool {
         .any(|kind| unsafe { IsWellKnownSid(sid, kind) } != 0)
 }
 
+/// The process list, scanned at most once a second: any program may ask, and a scan
+/// reads every process. A scan that doesn't show the target under its name is redone.
+fn processes(target: &Target) -> Result<Vec<crate::kill::Proc>, String> {
+    static LAST: Mutex<Option<(Instant, Vec<crate::kill::Proc>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, procs)) = last.as_ref() {
+        let listed = procs
+            .iter()
+            .any(|p| p.pid == target.pid && p.name.eq_ignore_ascii_case(&target.name));
+        if listed && at.elapsed() < Duration::from_secs(1) {
+            return Ok(procs.clone());
+        }
+    }
+    let mut sys = sysinfo::System::new().map_err(|e| e.to_string())?;
+    let procs = crate::kill::snapshot(&mut sys, true);
+    *last = Some((Instant::now(), procs.clone()));
+    Ok(procs)
+}
+
 fn kill(pid: u32, programs: &[Program], client_session: u32) -> Result<(), String> {
     // Holding the handle keeps the pid from being reused between the checks and the kill.
     let process = open_process(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
@@ -413,13 +432,7 @@ fn kill(pid: u32, programs: &[Program], client_session: u32) -> Result<(), Strin
         session: session_of(pid).ok_or_else(|| format!("Can't read process {pid}"))?,
         service_owner: service_owner(&process),
     };
-    let mut sys = sysinfo::System::new().map_err(|e| e.to_string())?;
-    kill_allowed(
-        &target,
-        client_session,
-        programs,
-        &crate::kill::snapshot(&mut sys),
-    )?;
+    kill_allowed(&target, client_session, programs, &processes(&target)?)?;
     if unsafe { TerminateProcess(process.0, 1) } == 0 {
         return Err(last_error(&format!("Killing {}", target.name)));
     }

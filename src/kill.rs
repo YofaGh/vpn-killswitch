@@ -53,6 +53,13 @@ const PROTECTED: &[&str] = &[
     "TextInputHost.exe",
 ];
 
+/// Package first words shared by many unrelated apps: never matched by an entry's name.
+const GENERIC_PACKAGE_WORDS: &[&str] = &["microsoft", "microsoftwindows", "windows"];
+
+fn is_protected(name: &str) -> bool {
+    PROTECTED.iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
 /// `*` matches any run of characters, including none. Both sides already lowercase.
 fn glob(pattern: &str, text: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
@@ -151,8 +158,9 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
         })
         .collect();
     if program.children {
-        // Same app package as a match, or a package named after the entry (the app itself
-        // may not be running). Never a system process, whatever package it runs as.
+        // Same app package as a match, or a package whose first word (its maker or app,
+        // like `Filee` in `Filee.ExplorerMenu`) is the entry: the app itself may not be
+        // running. Never a generic word, and never a system process.
         let mine: Vec<String> = found
             .iter()
             .filter_map(|p| p.package.as_deref().map(str::to_lowercase))
@@ -161,12 +169,11 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
             let Some(package) = p.package.as_deref().map(str::to_lowercase) else {
                 continue;
             };
-            let named = package
-                .split('.')
-                .any(|part| name_matches(&format!("{part}.exe"), &program.name));
-            let protected = PROTECTED.iter().any(|s| s.eq_ignore_ascii_case(&p.name));
+            let first = package.split('.').next().unwrap_or_default();
+            let named = !GENERIC_PACKAGE_WORDS.contains(&first)
+                && name_matches(&format!("{first}.exe"), &program.name);
             if (named || mine.contains(&package))
-                && !protected
+                && !is_protected(&p.name)
                 && !found.iter().any(|f| f.pid == p.pid)
             {
                 found.push(p);
@@ -185,7 +192,11 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
                 // Windows reuses PIDs: a "child" older than its parent belongs to a dead process.
                 // Start 0 means unknown (process couldn't be opened), so the edge can't be trusted.
                 let known = kid.start > 0 && parent.start > 0;
-                if known && kid.start >= parent.start && !found.iter().any(|f| f.pid == kid.pid) {
+                if known
+                    && kid.start >= parent.start
+                    && !is_protected(&kid.name)
+                    && !found.iter().any(|f| f.pid == kid.pid)
+                {
                     found.push(kid);
                 }
             }
@@ -203,7 +214,14 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
 }
 
 /// Refresh the process list (names, parents, start times only: cheap) and copy it out.
-pub fn snapshot(sys: &mut sysinfo::System) -> Vec<Proc> {
+/// Whether any entry looks at app packages (only children do).
+pub fn wants_packages(programs: &[Program]) -> bool {
+    programs.iter().any(|p| p.enabled && p.children)
+}
+
+/// The running processes. `packages`: also read each one's app package (a system call
+/// per process), needed only by entries with children.
+pub fn snapshot(sys: &mut sysinfo::System, packages: bool) -> Vec<Proc> {
     sys.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
         true,
@@ -224,7 +242,11 @@ pub fn snapshot(sys: &mut sysinfo::System) -> Vec<Proc> {
                 start: p.start_time(),
                 long_name: long_name(&name, cmd0.as_deref()),
                 name,
-                package: package_of(p.pid().as_u32()),
+                package: if packages {
+                    package_of(p.pid().as_u32())
+                } else {
+                    None
+                },
             }
         })
         .collect()
@@ -459,6 +481,31 @@ mod tests {
     }
 
     #[test]
+    fn package_rule_stays_narrow() {
+        let procs = [
+            pkg(10, "WindowsTerminal.exe", "Microsoft.WindowsTerminal"),
+            pkg(11, "Widgets.exe", "MicrosoftWindows.Client.WebExperience"),
+            pkg(12, "dllhost.exe", "Contoso.ExplorerMenu"),
+        ];
+        // Only the package's first word counts, and never a generic one.
+        assert!(targets(&procs, &prog("*soft*", true), 1).is_empty());
+        assert!(targets(&procs, &prog("windows", true), 1).is_empty());
+        assert!(targets(&procs, &prog("client.exe", true), 1).is_empty());
+        assert!(targets(&procs, &prog("explorermenu.exe", true), 1).is_empty());
+        assert_eq!(targets(&procs, &prog("contoso.exe", true), 1), vec![12]);
+    }
+
+    #[test]
+    fn children_never_include_protected() {
+        let procs = [
+            p(10, 1, 100, "cmd.exe"),
+            p(11, 10, 101, "conhost.exe"),
+            p(12, 10, 101, "ping.exe"),
+        ];
+        assert_eq!(targets(&procs, &prog("cmd.exe", true), 1), vec![10, 12]);
+    }
+
+    #[test]
     fn tree_kill_follows_children() {
         let procs = [
             p(10, 1, 100, "app.exe"),
@@ -506,7 +553,7 @@ mod live {
     #[ignore]
     fn live_snapshot() {
         let mut sys = sysinfo::System::new().unwrap();
-        let procs = super::snapshot(&mut sys);
+        let procs = super::snapshot(&mut sys, true);
         println!(
             "{} processes, e.g. {:?}",
             procs.len(),

@@ -784,6 +784,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
     let mut last_kill: Option<String> = None;
     let mut last_status: Option<(&'static str, String)> = None;
     let mut last_location: Option<lookup::Located> = None;
+    let mut last_alert: Option<std::time::Instant> = None;
     loop {
         let t = timing(&shared);
         decider.set_fail_limit(t.fail_limit);
@@ -816,7 +817,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             let v6 = V6_VERDICT.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let mut procs = kill::snapshot(&mut sys);
+            let mut procs = kill::snapshot(&mut sys, kill::wants_packages(&programs));
             if should_kill_any(&verdict, &[&dns, &v6], protection) {
                 #[allow(unused_mut)]
                 let mut report = kill::kill_matching(&sys, &procs, &programs);
@@ -833,7 +834,7 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 }
                 killed_now = kill_summary(&report);
                 if !report.killed.is_empty() {
-                    procs = kill::snapshot(&mut sys); // so the counts don't show what just died
+                    procs = kill::snapshot(&mut sys, kill::wants_packages(&programs)); // so the counts don't show what just died
                 }
             }
             let me = std::process::id();
@@ -862,8 +863,12 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
                 protection,
             )
         });
-        let alert =
-            eventlog::went_off(last_status.as_ref().map(|(k, _)| *k), kind).then(|| text.clone());
+        let alert = (eventlog::went_off(last_status.as_ref().map(|(k, _)| *k), kind)
+            && eventlog::alert_due(last_alert.map(|t| t.elapsed())))
+        .then(|| text.clone());
+        if alert.is_some() {
+            last_alert = Some(std::time::Instant::now());
+        }
         let mut events = Vec::new();
         if eventlog::status_changed(
             last_status.as_ref().map(|(k, t)| (*k, t.as_str())),
@@ -1397,7 +1402,7 @@ fn kill_all_and_exit(shared: &Shared, weak: slint::Weak<AppWindow>) {
         .clone();
     let failure = match sysinfo::System::new() {
         Ok(mut sys) => {
-            let procs = kill::snapshot(&mut sys);
+            let procs = kill::snapshot(&mut sys, kill::wants_packages(&programs));
             #[allow(unused_mut)]
             let mut report = kill::kill_matching(&sys, &procs, &programs);
             #[cfg(windows)]

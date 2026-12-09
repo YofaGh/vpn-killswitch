@@ -37,6 +37,11 @@ pub fn went_off(prev: Option<&str>, kind: &str) -> bool {
     kind == "off" && prev.is_some_and(|p| p != "off")
 }
 
+/// A VPN that keeps dropping notifies at most once a minute.
+pub fn alert_due(since_last: Option<std::time::Duration>) -> bool {
+    since_last.is_none_or(|d| d >= std::time::Duration::from_secs(60))
+}
+
 /// Whether a new status is worth a log line: the state changed, or the VPN IP changed.
 pub fn status_changed(prev: Option<(&str, &str)>, kind: &str, text: &str) -> bool {
     match prev {
@@ -87,6 +92,14 @@ mod tests {
         assert!(!went_off(Some("off"), "off")); // still off: once is enough
         assert!(!went_off(None, "off")); // started while off: no popup at login
         assert!(!went_off(Some("off"), "ok"));
+    }
+
+    #[test]
+    fn alerts_at_most_once_a_minute() {
+        use std::time::Duration;
+        assert!(alert_due(None));
+        assert!(!alert_due(Some(Duration::from_secs(20)))); // a flapping VPN
+        assert!(alert_due(Some(Duration::from_secs(60))));
     }
 
     #[test]

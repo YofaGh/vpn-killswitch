@@ -667,9 +667,15 @@ export component AppWindow inherits Window {
                     clip: true;
                     if log.length == 0: Empty { text: "Nothing yet"; }
                     ListView {
-                        // Follow the newest line, at the bottom.
+                        // Follow the newest line, at the bottom, unless scrolled up to read.
+                        property <bool> follow: true;
+                        changed content-y => {
+                            self.follow = self.content-y <= self.visible-height - self.content-height + 2px;
+                        }
                         changed content-height => {
-                            self.content-y = min(0px, self.visible-height - self.content-height);
+                            if self.follow {
+                                self.content-y = min(0px, self.visible-height - self.content-height);
+                            }
                         }
                         for line in log: Text {
                             text: line;

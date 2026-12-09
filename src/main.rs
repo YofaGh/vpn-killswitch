@@ -12,6 +12,8 @@ mod kill;
 mod lookup;
 mod proxy;
 mod titlebar;
+#[cfg(any(windows, test))]
+mod trayvis;
 mod update;
 
 use std::collections::HashMap;
@@ -1013,6 +1015,34 @@ fn wire_window_controls(ui: &AppWindow) {
     });
 }
 
+/// First run with a tray: move the icon out of the hidden `^` area, then never again.
+#[cfg(windows)]
+fn promote_tray_once(ui: &AppWindow, shared: &Shared) {
+    if shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .tray_promoted
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let (weak, shared) = (ui.as_weak(), shared.clone());
+    std::thread::spawn(move || {
+        let outcome = trayvis::promote_once(&exe);
+        if outcome == trayvis::Outcome::NotYet {
+            return;
+        }
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            update(&ui, &shared, |c| c.tray_promoted = true);
+            if outcome == trayvis::Outcome::Promoted {
+                log_event(&ui, "Tray icon pinned to the taskbar");
+            }
+        });
+    });
+}
+
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
 /// Why "Kill all and exit" must not exit: something it was told to kill still runs.
 fn kill_all_failure(report: &kill::KillReport) -> Option<String> {
@@ -1646,6 +1676,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let shown = true;
             if shown {
                 TRAY_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(windows)]
+                promote_tray_once(&ui, &shared);
             } else {
                 ui.set_message("No tray on this desktop: close minimizes instead".into());
             }

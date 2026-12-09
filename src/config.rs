@@ -21,6 +21,8 @@ pub struct Config {
     /// Check GitHub for a newer release on start and daily.
     pub auto_update: bool,
     pub timing: Timing,
+    /// The tray icon was moved out of the hidden area once (Windows 11); never again.
+    pub tray_promoted: bool,
 }
 
 /// How often and how patiently the app checks. Ranges keep protection from being tuned away.
@@ -91,6 +93,7 @@ impl Default for Config {
             ipv6_check: false,
             auto_update: true,
             timing: Timing::default(),
+            tray_promoted: false,
         }
     }
 }
@@ -308,6 +311,7 @@ mod tests {
                 check_secs: 7,
                 ..Timing::default()
             },
+            tray_promoted: true,
             trusted_dns: vec![Provider {
                 asn: 13335,
                 name: "Cloudflare, Inc.".into(),
@@ -401,6 +405,12 @@ mod tests {
         std::fs::write(&path, r#"{"whitelist":["1.2.3.4"]}"#).unwrap();
         let cfg = load(&path).unwrap();
         assert_eq!((cfg.whitelist.len(), cfg.programs.len()), (1, 0));
+    }
+
+    #[test]
+    fn old_file_has_tray_not_promoted() {
+        let cfg: Config = serde_json::from_str(r#"{"whitelist":[],"programs":[]}"#).unwrap();
+        assert!(!cfg.tray_promoted);
     }
 
     #[test]

@@ -121,6 +121,9 @@ pub struct Proc {
     pub name: String,
     /// Linux cuts `name` to 15 characters; this is the full one when it was cut.
     pub long_name: Option<String>,
+    /// Windows: the app package it runs as, like `Filee.ExplorerMenu`. Processes Windows
+    /// starts for an app (a COM Surrogate for its Explorer menu) share it but not a parent.
+    pub package: Option<String>,
 }
 
 /// The full program name when Linux cut `comm` to 15 characters: the file name of the
@@ -148,6 +151,27 @@ pub fn targets(procs: &[Proc], program: &Program, me: u32) -> Vec<u32> {
         })
         .collect();
     if program.children {
+        // Same app package as a match, or a package named after the entry (the app itself
+        // may not be running). Never a system process, whatever package it runs as.
+        let mine: Vec<String> = found
+            .iter()
+            .filter_map(|p| p.package.as_deref().map(str::to_lowercase))
+            .collect();
+        for p in procs {
+            let Some(package) = p.package.as_deref().map(str::to_lowercase) else {
+                continue;
+            };
+            let named = package
+                .split('.')
+                .any(|part| name_matches(&format!("{part}.exe"), &program.name));
+            let protected = PROTECTED.iter().any(|s| s.eq_ignore_ascii_case(&p.name));
+            if (named || mine.contains(&package))
+                && !protected
+                && !found.iter().any(|f| f.pid == p.pid)
+            {
+                found.push(p);
+            }
+        }
         let mut kids: HashMap<u32, Vec<&Proc>> = HashMap::new();
         for p in procs {
             if let Some(parent) = p.parent.filter(|&parent| parent != p.pid) {
@@ -200,9 +224,37 @@ pub fn snapshot(sys: &mut sysinfo::System) -> Vec<Proc> {
                 start: p.start_time(),
                 long_name: long_name(&name, cmd0.as_deref()),
                 name,
+                package: package_of(p.pid().as_u32()),
             }
         })
         .collect()
+}
+
+/// The app package `pid` runs as (the family name's part before `_`), if any.
+#[cfg(windows)]
+pub fn package_of(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 128]; // PACKAGE_FAMILY_NAME_MAX_LENGTH is 64
+    let mut len = buf.len() as u32;
+    let ok = unsafe { GetPackageFamilyName(handle, &mut len, buf.as_mut_ptr()) } == 0;
+    unsafe { CloseHandle(handle) };
+    if !ok {
+        return None;
+    }
+    let family = String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]);
+    family.split('_').next().map(str::to_string)
+}
+
+#[cfg(not(windows))]
+pub fn package_of(_pid: u32) -> Option<String> {
+    None
 }
 
 #[derive(Default, Debug)]
@@ -320,6 +372,7 @@ mod tests {
             start: 1,
             name: "telegram-deskto".into(),
             long_name: Some("telegram-desktop".into()),
+            package: None,
         };
         assert_eq!(targets(&[p], &Program::new("telegram-desktop"), 1), vec![5]);
     }
@@ -361,6 +414,13 @@ mod tests {
             start,
             name: name.into(),
             long_name: None,
+            package: None,
+        }
+    }
+    fn pkg(pid: u32, name: &str, package: &str) -> Proc {
+        Proc {
+            package: Some(package.into()),
+            ..p(pid, 1, 100, name)
         }
     }
     fn prog(name: &str, children: bool) -> Program {
@@ -369,6 +429,33 @@ mod tests {
             enabled: true,
             children,
         }
+    }
+
+    #[test]
+    fn children_include_same_app_package() {
+        let procs = [
+            pkg(10, "Filee.exe", "Filee.ExplorerMenu"),
+            // COM Surrogate: started by svchost, not by Filee, but runs as Filee's package.
+            pkg(11, "dllhost.exe", "Filee.ExplorerMenu"),
+            p(12, 11, 101, "worker.exe"),
+            pkg(13, "dllhost.exe", "WinRAR.ShellExtension"),
+            pkg(14, "SearchHost.exe", "Filee.ExplorerMenu"), // protected: never
+        ];
+        assert_eq!(
+            targets(&procs, &prog("filee.exe", true), 1),
+            vec![10, 11, 12]
+        );
+        assert_eq!(targets(&procs, &prog("filee.exe", false), 1), vec![10]);
+        // Filee itself isn't running: its package's name still ties the surrogate to it.
+        assert_eq!(
+            targets(&procs[1..], &prog("filee.exe", true), 1),
+            vec![11, 12]
+        );
+        assert_eq!(
+            targets(&procs[1..], &prog("*filee*", true), 1),
+            vec![11, 12]
+        );
+        assert!(targets(&procs[1..], &prog("explorermenu.exe", false), 1).is_empty());
     }
 
     #[test]

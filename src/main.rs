@@ -898,15 +898,54 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
     }
 }
 
-/// Solid 16x16 square in the same colour as the window's status dot.
-fn tray_rgba(kind: &str) -> Vec<u8> {
-    let rgb: [u8; 3] = match kind {
-        "ok" => [0x2e, 0x9d, 0x4d],
-        "off" => [0xd9, 0x3a, 0x3a],
-        "warn" => [0xe0, 0xa0, 0x20],
-        _ => [0x8a, 0x8a, 0x8a],
+/// The app's shield in the status colour (as the window's status dot), with a mark of
+/// its own for each status, so it reads without colour too. Straight RGBA, `size` square.
+fn tray_rgba(kind: &str, size: u32) -> Vec<u8> {
+    let (fill, mark) = match kind {
+        "ok" => ("#2e9d4d", "M22 32 L29 39 L43 24"),
+        "off" => ("#d93a3a", "M25 25 L39 39 M39 25 L25 39"),
+        "warn" => ("#e0a020", "M32 20 V33 M32 43 V43.5"),
+        _ => ("#8a8a8a", "M23 32 H41"),
     };
-    [rgb[0], rgb[1], rgb[2], 0xff].repeat(16 * 16)
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+        <path d="M32 4 L56 13 V30 C56 45 46 56 32 60 C18 56 8 45 8 30 V13 Z" fill="{fill}"/>
+        <path d="{mark}" fill="none" stroke="#ffffff" stroke-width="7"
+            stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+    );
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
+        .expect("the tray icon's SVG is fixed");
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).expect("a non-zero size");
+    let scale = size as f32 / 64.0;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect()
+}
+
+/// The tray's icon size in pixels, so the icon is drawn sharp at any display scale.
+fn tray_size() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        (unsafe { GetSystemMetrics(SM_CXSMICON) }).clamp(16, 64) as u32
+    }
+    #[cfg(not(windows))]
+    32
+}
+
+fn tray_icon_for(kind: &str) -> Result<tray_icon::Icon, tray_icon::BadIcon> {
+    let size = tray_size();
+    tray_icon::Icon::from_rgba(tray_rgba(kind, size), size, size)
 }
 
 /// Windows cuts tray tooltips at 127 characters.
@@ -949,7 +988,7 @@ fn show_status(ui: &AppWindow, kind: &str, text: &str, flag: Option<&str>) {
     ui.set_status_text(text.into());
     TRAY.with(|tray| {
         if let Some(tray) = tray.borrow().as_ref() {
-            let _ = tray.set_icon(tray_icon::Icon::from_rgba(tray_rgba(kind), 16, 16).ok());
+            let _ = tray.set_icon(tray_icon_for(kind).ok());
             let _ = tray.set_tooltip(Some(tray_tooltip(text)));
         }
     });
@@ -1434,7 +1473,7 @@ fn build_tray(
     shared: Shared,
 ) -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let show = MenuItem::new("Show", true, None);
     let kill_exit = MenuItem::new("Kill all and exit", true, None);
@@ -1479,7 +1518,7 @@ fn build_tray(
     Ok(TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip(tray_tooltip("Starting…"))
-        .with_icon(Icon::from_rgba(tray_rgba("idle"), 16, 16)?)
+        .with_icon(tray_icon_for("idle")?)
         .build()?)
 }
 
@@ -2342,12 +2381,45 @@ mod tests {
     }
 
     #[test]
-    fn tray_colour_follows_status() {
-        assert_eq!(&tray_rgba("ok")[..4], &[0x2e, 0x9d, 0x4d, 0xff]);
-        assert_eq!(&tray_rgba("off")[..4], &[0xd9, 0x3a, 0x3a, 0xff]);
-        assert_eq!(&tray_rgba("warn")[..4], &[0xe0, 0xa0, 0x20, 0xff]);
-        assert_eq!(&tray_rgba("idle")[..4], &[0x8a, 0x8a, 0x8a, 0xff]);
-        assert_eq!(tray_rgba("ok").len(), 16 * 16 * 4);
+    fn tray_icon_is_a_shield_in_the_status_colour() {
+        let px = |img: &[u8], size: usize, x: usize, y: usize| {
+            let i = (y * size + x) * 4;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        for size in [16, 24, 32] {
+            for (kind, rgb) in [
+                ("ok", [0x2e, 0x9d, 0x4d]),
+                ("off", [0xd9, 0x3a, 0x3a]),
+                ("warn", [0xe0, 0xa0, 0x20]),
+                ("idle", [0x8a, 0x8a, 0x8a]),
+            ] {
+                let img = tray_rgba(kind, size);
+                assert_eq!(img.len(), size as usize * size as usize * 4);
+                let s = size as usize;
+                // Outside the shield: clear. Its upper left, clear of the mark: the colour.
+                assert_eq!(px(&img, s, 0, s - 1)[3], 0, "{kind} {size}");
+                assert_eq!(
+                    px(&img, s, s / 4, s / 4),
+                    [rgb[0], rgb[1], rgb[2], 0xff],
+                    "{kind} {size}"
+                );
+            }
+        }
+        // Each status has its own mark, not just its own colour.
+        let marks: Vec<Vec<u8>> = ["ok", "off", "warn", "idle"]
+            .iter()
+            .map(|k| {
+                tray_rgba(k, 32)
+                    .chunks(4)
+                    .map(|p| (p[0] == 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        for i in 0..marks.len() {
+            for j in i + 1..marks.len() {
+                assert_ne!(marks[i], marks[j]);
+            }
+        }
     }
 
     #[test]

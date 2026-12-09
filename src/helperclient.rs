@@ -16,6 +16,13 @@ pub enum HelperState {
     Incompatible,
 }
 
+impl HelperState {
+    /// Can it kill now? An older helper still speaks the same protocol.
+    pub fn usable(&self) -> bool {
+        matches!(self, HelperState::Ready | HelperState::NeedsUpdate { .. })
+    }
+}
+
 /// What the helper's Hello (protocol, version) means for an app at `app_version`.
 pub fn state_from(hello: Option<(u32, String)>, app_version: &str) -> HelperState {
     match hello {
@@ -28,14 +35,24 @@ pub fn state_from(hello: Option<(u32, String)>, app_version: &str) -> HelperStat
     }
 }
 
-/// Send one request and read the reply. Waits up to 2 s for a free pipe.
+/// Send one request and read the reply: up to 2 s for a free pipe, 5 s for the answer,
+/// so a stuck helper can't stall the protection loop.
 #[cfg(windows)]
 pub fn request(request: Request) -> Result<Reply, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(exchange(request));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| Err("Helper did not answer".into()))
+}
+
+#[cfg(windows)]
+fn exchange(request: Request) -> Result<Reply, String> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
-    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Pipes::{GetNamedPipeServerSessionId, WaitNamedPipeW};
 
     let name = crate::helper::wide(PIPE);
     if unsafe { WaitNamedPipeW(name.as_ptr(), 2000) } == 0 {
@@ -47,9 +64,9 @@ pub fn request(request: Request) -> Result<Reply, String> {
         .open(PIPE)
         .map_err(|e| format!("Helper: {e}"))?;
     // Only a service runs in session 0: anything else holding the name isn't the helper.
-    let (mut server, mut session) = (0, u32::MAX);
-    let real = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } != 0
-        && unsafe { ProcessIdToSessionId(server, &mut session) } != 0
+    // (Asks the pipe, not the process: the app can't open a SYSTEM process.)
+    let mut session = u32::MAX;
+    let real = unsafe { GetNamedPipeServerSessionId(pipe.as_raw_handle(), &mut session) } != 0
         && session == 0;
     if !real {
         return Err("Helper pipe is not the helper".into());
@@ -134,6 +151,19 @@ pub fn elevate(flag: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outdated_helper_still_kills() {
+        assert!(HelperState::Ready.usable());
+        assert!(
+            HelperState::NeedsUpdate {
+                helper: "0.1.0".into()
+            }
+            .usable()
+        );
+        assert!(!HelperState::Missing.usable());
+        assert!(!HelperState::Incompatible.usable());
+    }
 
     #[test]
     fn helper_state_from_hello() {

@@ -5,9 +5,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// Bumped only when a request or reply changes shape.
 pub const PROTOCOL: u32 = 1;
 /// The helper's service name.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const SERVICE: &str = "VPNKillSwitchHelper";
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const PIPE: &str = r"\\.\pipe\VPNKillSwitchHelper";
 /// The helper only talks to a process running an exe with this name.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const EXE_NAME: &str = "VPNKillSwitch.exe";
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]

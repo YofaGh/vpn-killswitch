@@ -213,7 +213,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     set_state(SERVICE_RUNNING);
     std::thread::spawn(|| {
         serve();
-        request_stop(); // the pipe couldn't be made: stop, and Windows restarts us
+        // No security descriptor: exit without reporting STOPPED, so Windows sees a
+        // failure and restarts us (a clean stop would not be restarted).
+        std::process::exit(1);
     });
     let mut stop = STOP.lock().unwrap_or_else(|e| e.into_inner());
     while !*stop {
@@ -253,9 +255,12 @@ fn serve() {
         };
         (h != INVALID_HANDLE_VALUE).then(|| unsafe { File::from_raw_handle(h) })
     };
-    // The first instance must be ours: if another process holds the name, give up.
-    let Some(mut next) = create(true) else {
-        return;
+    // The first instance must be ours: while another process holds the name, wait.
+    let mut next = loop {
+        if let Some(pipe) = create(true) {
+            break pipe;
+        }
+        std::thread::sleep(Duration::from_secs(5));
     };
     loop {
         let connected = unsafe { ConnectNamedPipe(next.as_raw_handle(), null_mut()) } != 0

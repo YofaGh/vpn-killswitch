@@ -8,6 +8,8 @@ mod eventlog;
 #[cfg(any(windows, test))]
 mod firewall;
 mod flags;
+#[cfg(any(windows, test))]
+mod helperproto;
 mod instance;
 mod ipv6leak;
 mod kill;

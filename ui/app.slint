@@ -27,7 +27,7 @@ global Icons {
     out property <string> remove: "\u{E711}";
     out property <string> minus: "\u{E738}";
     out property <string> copy: "\u{E8C8}";
-    out property <string> open: "\u{E8E5}";
+    out property <string> open: "\u{E838}";
 }
 
 global Ink {
@@ -715,7 +715,7 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         spacing: 8px;
-                        SectionLabel { text: "Updates"; }
+                        SectionLabel { text: "Startup"; }
                         HorizontalLayout {
                             spacing: 12px;
                             Text {
@@ -729,6 +729,11 @@ export component AppWindow inherits Window {
                                 toggled => { set-autostart(self.checked); }
                             }
                         }
+                    }
+
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionLabel { text: "Updates"; }
                         HorizontalLayout {
                             spacing: 12px;
                             Text {

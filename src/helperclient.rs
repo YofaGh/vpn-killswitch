@@ -179,6 +179,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows' wording for its error codes; the helper is Windows-only
     fn setup_failure_says_why() {
         assert_eq!(setup_error(5), "The helper setup failed: Access is denied.");
         assert_eq!(setup_error(1), "The helper setup failed (code 1)");

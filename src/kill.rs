@@ -4,7 +4,7 @@ use crate::config::Program;
 
 /// System processes no entry may match: killing them breaks the desktop or the session.
 /// Windows and Linux names share one list, so a settings file means the same on both.
-const PROTECTED: &[&str] = &[
+pub(crate) const PROTECTED: &[&str] = &[
     // Linux
     "systemd",
     "init",

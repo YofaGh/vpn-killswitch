@@ -5,6 +5,8 @@ mod config;
 mod decide;
 mod dnsleak;
 mod eventlog;
+#[cfg(any(windows, test))]
+mod firewall;
 mod flags;
 mod instance;
 mod ipv6leak;

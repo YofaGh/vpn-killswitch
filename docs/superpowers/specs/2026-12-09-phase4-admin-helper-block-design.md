@@ -1,5 +1,7 @@
 # Phase 4: admin helper, block a program's internet instead of killing it
 
+> **Amended 2026-12-09:** Block (#13) is dropped. The user decided firewall rules are too complex and might not behave right. Everything below about Block, firewall rules, `exe` paths and lifting blocks no longer applies; the helper only kills.
+
 Wishlist items #12 and #13. The last phase.
 
 ## Why

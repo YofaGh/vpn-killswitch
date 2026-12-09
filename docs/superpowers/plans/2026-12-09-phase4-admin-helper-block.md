@@ -1,5 +1,8 @@
 # Phase 4: admin helper and Block Implementation Plan
 
+> **Amended 2026-12-09:** the user dropped Block (#13): firewall rules are too complex and might not behave right. The helper only kills programs that need admin rights. Tasks 1 and 2 were reverted in commit 69948c4; Tasks 6 to 8 below are the kill-only versions.
+
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Per-program Kill/Block, with a once-installed admin helper service that kills elevated programs and manages firewall block rules, without prompts.
@@ -193,81 +196,48 @@
 - [ ] **Step 4:** Run `cargo test`. Expected: all pass.
 - [ ] **Step 5:** Commit `feat(helper): app-side client and elevation`.
 
-### Task 6: Block in the protection loop
+### Task 6: Kill through the helper in the protection loop
 
 **Files:**
-- Modify: `src/main.rs` (the check loop around `kill_matching`, the Quit and Kill-all paths, the tray, start-up)
-- Modify: `src/kill.rs` (split by action)
+- Modify: `src/main.rs` (the kill loop and "Kill all and exit")
+- Modify: `src/kill.rs` (report which kills failed for lack of rights)
 
 **Interfaces:**
-- Consumes: Tasks 1, 2, 3 and 5.
+- Consumes: Tasks 3 and 5.
 - Produces:
-  - `fn blocks_should_lift(ip: &Verdict, leaks: &[&LeakVerdict], protection: bool) -> bool` in main.
-  - `kill::block_paths(procs: &[Proc], programs: &[Program], me: u32, system_root: &Path) -> (Vec<PathBuf>, Vec<String>)`: the paths to block and the skipped names. It covers enabled Block programs only (with their children when `children` is set).
-  - `kill_matching` covers only `Action::Kill` programs, plus Block programs when the helper is unusable.
-  - `KillReport.blocked: Vec<String>`
-  - `fn helper_kill_retry(report: &mut KillReport, failed_pids: ..)`: retries failed kills through the helper when its state is Ready.
-  - A thread-local or static `BLOCKED: Mutex<Vec<PathBuf>>`, mirrored to the UI.
+  - `KillReport` gains `denied: Vec<(u32, String)>`: the pid and name of each kill that failed with access denied.
+  - `fn helper_retry(report: &mut KillReport, names: &[String])` in main: when the helper is Ready, it sends `Kill` for each denied pid and moves the successes into the killed list.
 
-- [ ] **Step 1: Write the failing tests.**
-  - `lift_only_on_green_or_off`. The result is true for:
-    - `(Ok, [], true)`
-    - `(Kill, [], false)`
-
-    It is false for:
-    - `(Warn, [], true)`
-    - `(Idle, [], true)`
-    - `(Kill, [], true)`
-    - `(Ok, [Leak], true)`
-  - `block_paths_skip_shared`: a Block program `telegram` whose child is `C:\Windows\System32\cmd.exe` gives paths `[C:\Apps\Telegram.exe]` and skipped `["cmd.exe"]`. A Kill program gives nothing. A process with `exe: None` falls into a separate `pids` list for `BlockPid`, so the return type grows a third item `Vec<u32>`.
-  - `block_falls_back_to_kill`: `kill::split_targets(programs, helper_ready: bool)` puts a Block program in the kill set when `helper_ready` is false.
+- [ ] **Step 1: Write the failing test** `denied_kills_are_reported`: a kill that fails with access denied lands in `denied`, and other failures stay in the failed list.
 - [ ] **Step 2:** Run `cargo test`. Expected: unresolved names.
-- [ ] **Step 3: Implement in the loop.**
-  - **When `should_kill_any`:**
-    - Kill programs are killed; failed PIDs are retried through the helper when it's Ready.
-    - Block programs: for each path not in `BLOCKED`, send `Block`. For each PID with no path, send `BlockPid`.
-    - Log "Blocked {name}" once per newly blocked exe, and log skips once per name per outage.
-  - **When `blocks_should_lift` and `BLOCKED` isn't empty:** send `Unblock`, clear `BLOCKED`, and log "Restored internet for {names}".
-  - **At start:** fill `BLOCKED` from `Blocked`, if the helper is Ready.
-  - **Quit:** `Unblock` before exiting. "Kill all and exit" also kills Block programs (`split_targets` with `helper_ready = false`).
-  - **Tray:** a "Restore internet" item, enabled only while `BLOCKED` isn't empty. It sends `Unblock` and logs.
-- [ ] **Step 4:** Run `cargo test` and `cargo clippy --all-targets -- -D warnings`. Expected: pass and clean.
-- [ ] **Step 5: Manual check.** This needs the helper from Task 4, installed by the user from an elevated terminal.
-  1. Run a test copy with `VKS_DEMO_IP` set to a non-whitelisted IP, protection on, and a Block program `notepad.exe` launched from a copy at `%TEMP%\vkstest\notepad.exe`. Copy notepad there first, because System32 is never blocked.
-  2. `netsh advfirewall firewall show rule name="VPN Kill Switch block"` shows two rules.
-  3. Restart with the whitelisted IP. The rules are gone, and the log shows both lines.
-- [ ] **Step 6:** Commit `feat(block): block and restore through the helper`.
+- [ ] **Step 3: Implement.** After `kill_matching`, call `helper_retry` with the enabled program names. "Kill all and exit" does the same.
+- [ ] **Step 4:** Run `cargo test` and clippy. Expected: pass and clean.
+- [ ] **Step 5:** Commit `feat(helper): kill admin programs through the helper`.
 
-### Task 7: UI (Kill/Block, the Helper row, the offer)
+### Task 7: UI (the Helper row and the offer)
 
 **Files:**
 - Modify: `ui/app.slint`
 - Modify: `src/main.rs` (callbacks and properties)
 
 **Interfaces:**
-- Consumes: Tasks 1, 5 and 6.
+- Consumes: Tasks 5 and 6.
 - Produces:
-  - Slint properties `can-block: bool`, `helper-state: string` (`"missing" | "ready" | "update" | "incompatible"`) and `helper-busy: bool`.
-  - Callbacks `set-program-action(int, bool /*block*/)`, `helper-install()` and `helper-remove()`.
-  - The program model row gains `block: bool` and `blocked: bool`.
+  - Slint properties `can-helper: bool` (Windows), `helper-state: string` (`"missing" | "ready" | "update" | "incompatible"`) and `helper-busy: bool`.
+  - Callbacks `helper-install()` and `helper-remove()`.
 
-- [ ] **Step 1: Program rows.**
-  - A two-segment control (Kill | Block) on each row, using the theme's segmented-button style (the Theme selector in Settings), and only when `can-block`.
-  - When the row's exe is currently blocked, the count text reads "blocked".
-  - The heading changes from "Programs to kill" to "Programs".
-- [ ] **Step 2: The Settings "Helper" section** (only when `can-block`):
-  - It has the explanation line.
+- [ ] **Step 1: The Settings "Helper" section** (only when `can-helper`):
+  - The explanation line: "Kills programs that run as admin, without asking each time".
   - Missing → Install. Ready → "Installed" and Remove. update → "Helper needs updating" and Update. incompatible → "Helper is from another version" and Update.
   - While busy, the buttons are disabled.
   - Install and Update call `elevate("--install-helper")` on a worker thread. Remove calls `elevate("--remove-helper")`.
   - Afterwards, refresh the state and log "Helper installed", "Helper removed" or the error.
-- [ ] **Step 3: The offer.**
-  - Setting a row to Block while the state isn't Ready shows the message bar "Block needs the helper" with the action "Install helper". The row stays Kill unless the install succeeds, after which it's set to Block.
-  - The first kill failure while the helper is Missing and `!helper_offer_dismissed` shows "Some programs need admin rights to kill" with the action "Install helper". Closing it sets `helper_offer_dismissed = true`.
+- [ ] **Step 2: The offer.**
+  - The first denied kill while the helper is Missing and `!helper_offer_dismissed` shows "Some programs need admin rights to kill" with the action "Install helper". Closing it sets `helper_offer_dismissed = true`.
   - The message bar has no action button today: add one optional action (`in property <string> message-action`, `callback message-act()`), shown only when the text isn't empty.
   - A NeedsUpdate state seen at start shows "Helper needs updating" with Update, once per app version. Store `helper_update_offered: String` in config.
-- [ ] **Step 4:** Run `cargo build`. Take screenshots of the main window and Settings with the test copy (helper Missing). Expected: a row with a Kill|Block control, and a Settings Helper row with Install.
-- [ ] **Step 5:** Run `cargo test` and clippy, then commit `feat(ui): kill or block, helper settings and offer`.
+- [ ] **Step 3:** Run `cargo build`. Take a screenshot of Settings with the test copy (helper Missing). Expected: a Helper row with Install.
+- [ ] **Step 4:** Run `cargo test` and clippy, then commit `feat(ui): helper settings and offer`.
 
 ### Task 8: Installer and README
 
@@ -276,15 +246,14 @@
 - Modify: `README.md`
 
 - [ ] **Step 1: The WiX custom action.**
-  - It runs `"[CommonAppDataFolder]VPN Kill Switch\helper\VPNKillSwitch.exe" --remove-helper`, deferred, with `Impersonate="no"` and `Return="ignore"`.
+  - It runs `"[INSTALLFOLDER]VPNKillSwitch.exe" --remove-helper` (the installed app, not the helper's copy, which can't delete itself while running). It is deferred, with `Impersonate="no"` and `Return="ignore"`.
   - It's scheduled before `RemoveFiles`, with the condition `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`.
-  - The action ignores a missing exe, so an uninstall without a helper succeeds.
+  - With no helper installed, `--remove-helper` succeeds.
   - Build with `installer/build-msi.ps1`. Expected: the MSI builds.
 - [ ] **Step 2: README.**
   - Replace "Programs running as administrator can't be killed unless…" with a short Helper paragraph: what it is, when it's offered, and how to remove it.
-  - Add Block to the program list section (Windows only, lifted when the VPN is back, survives a crash).
   - Change the "No admin rights needed" line to say that the optional helper asks for admin once.
-- [ ] **Step 3:** Commit `docs(readme): helper and block; installer removes the helper`.
+- [ ] **Step 3:** Commit `docs(readme): helper; installer removes the helper`.
 
 ### Task 9: Release build
 

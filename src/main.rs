@@ -818,7 +818,10 @@ fn watch(weak: slint::Weak<AppWindow>, shared: Shared, wake: std::sync::mpsc::Re
             let v6 = V6_VERDICT.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let mut procs = kill::snapshot(&mut sys);
             if should_kill_any(&verdict, &[&dns, &v6], protection) {
-                let report = kill::kill_matching(&sys, &procs, &programs);
+                #[allow(unused_mut)]
+                let mut report = kill::kill_matching(&sys, &procs, &programs);
+                #[cfg(windows)]
+                helper_retry(&mut report, &programs);
                 if let Some(note) = kill_note(&report, &now_hms()) {
                     last_kill = Some(note);
                 }
@@ -1176,6 +1179,27 @@ fn promote_tray_once(ui: &AppWindow, shared: &Shared) {
     });
 }
 
+/// Kills the app couldn't do (the program runs as admin) go to the helper, when it's usable.
+#[cfg(windows)]
+fn helper_retry(report: &mut kill::KillReport, programs: &[Program]) {
+    use helperproto::{Reply, Request};
+    if report.failed_pids.is_empty() || helperclient::state() != helperclient::HelperState::Ready {
+        return;
+    }
+    let names: Vec<String> = programs
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.name.clone())
+        .collect();
+    kill::retry_failed(report, |pid| {
+        let names = names.clone();
+        matches!(
+            helperclient::request(Request::Kill { pid, names }),
+            Ok(Reply::Ok)
+        )
+    });
+}
+
 /// Tray icon with Show / Quit. Must be built on the UI thread and kept alive.
 /// Why "Kill all and exit" must not exit: something it was told to kill still runs.
 fn kill_all_failure(report: &kill::KillReport) -> Option<String> {
@@ -1197,7 +1221,11 @@ fn kill_all_and_exit(shared: &Shared, weak: slint::Weak<AppWindow>) {
     let failure = match sysinfo::System::new() {
         Ok(mut sys) => {
             let procs = kill::snapshot(&mut sys);
-            kill_all_failure(&kill::kill_matching(&sys, &procs, &programs))
+            #[allow(unused_mut)]
+            let mut report = kill::kill_matching(&sys, &procs, &programs);
+            #[cfg(windows)]
+            helper_retry(&mut report, &programs);
+            kill_all_failure(&report)
         }
         Err(e) => Some(format!(
             "Could not read processes ({e}), so the app stays open"
@@ -1881,11 +1909,13 @@ mod tests {
         let ok = kill::KillReport {
             killed: vec!["a.exe".into()],
             failed: vec![],
+            ..Default::default()
         };
         assert_eq!(kill_all_failure(&ok), None);
         let bad = kill::KillReport {
             killed: vec![],
             failed: vec!["b.exe".into()],
+            ..Default::default()
         };
         assert_eq!(
             kill_all_failure(&bad).as_deref(),
@@ -2096,6 +2126,7 @@ mod tests {
         let r = kill::KillReport {
             killed: vec!["a.exe".into()],
             failed: vec![],
+            ..Default::default()
         };
         assert_eq!(kill_summary(&r).as_deref(), Some("killed a.exe"));
     }
@@ -2107,6 +2138,7 @@ mod tests {
         let r = kill::KillReport {
             killed: vec!["a.exe".into(), "b.exe".into()],
             failed: vec!["c.exe".into()],
+            ..Default::default()
         };
         assert_eq!(
             kill_note(&r, "12:00:00").as_deref(),

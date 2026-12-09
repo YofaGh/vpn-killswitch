@@ -1,5 +1,4 @@
 //! Windows Firewall rules that cut a program's internet (run by the admin helper).
-#![allow(dead_code)] // until the helper uses it (Task 4)
 
 use std::path::{Path, PathBuf};
 

@@ -8,6 +8,8 @@ mod eventlog;
 #[cfg(any(windows, test))]
 mod firewall;
 mod flags;
+#[cfg(windows)]
+mod helper;
 #[cfg(any(windows, test))]
 mod helperproto;
 mod instance;
@@ -1273,6 +1275,11 @@ fn build_tray(
 
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
+    // The admin helper's own modes run before anything else and never show a window.
+    #[cfg(windows)]
+    if let Some(code) = helper::dispatch(&args) {
+        std::process::exit(code);
+    }
     let updated = args.iter().any(|a| a == "--updated");
     // Started at login: stay in the tray.
     let hidden = args.iter().any(|a| a == "--hidden");

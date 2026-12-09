@@ -1,11 +1,15 @@
 //! What the app and the admin helper say to each other: one JSON object per line.
-#![allow(dead_code)] // until the helper and its client use it (Tasks 4 and 5)
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::PathBuf;
 
 /// Bumped only when a request or reply changes shape.
 pub const PROTOCOL: u32 = 1;
+/// The helper's service name.
+pub const SERVICE: &str = "VPNKillSwitchHelper";
+pub const PIPE: &str = r"\\.\pipe\VPNKillSwitchHelper";
+/// The helper only talks to a process running an exe with this name.
+pub const EXE_NAME: &str = "VPNKillSwitch.exe";
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(tag = "type")]

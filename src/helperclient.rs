@@ -1,5 +1,4 @@
 //! The app's side of the admin helper: ask it things, and install it with one UAC prompt.
-#![allow(dead_code)] // until the kill loop and the UI use it (Tasks 6 and 7)
 
 use crate::helperproto::PROTOCOL;
 #[cfg(windows)]

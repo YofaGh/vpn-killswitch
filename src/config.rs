@@ -25,6 +25,8 @@ pub struct Config {
     pub tray_promoted: bool,
     /// The "install the helper" offer after a kill failed was closed; don't offer again.
     pub helper_offer_dismissed: bool,
+    /// App version the "helper needs updating" banner was last shown for.
+    pub helper_update_offered: String,
 }
 
 /// How often and how patiently the app checks. Ranges keep protection from being tuned away.
@@ -97,6 +99,7 @@ impl Default for Config {
             timing: Timing::default(),
             tray_promoted: false,
             helper_offer_dismissed: false,
+            helper_update_offered: String::new(),
         }
     }
 }
@@ -316,6 +319,7 @@ mod tests {
             },
             tray_promoted: true,
             helper_offer_dismissed: true,
+            helper_update_offered: "0.4.0".into(),
             trusted_dns: vec![Provider {
                 asn: 13335,
                 name: "Cloudflare, Inc.".into(),

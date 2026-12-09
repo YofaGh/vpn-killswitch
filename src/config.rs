@@ -147,17 +147,6 @@ pub struct Program {
     pub enabled: bool,
     /// Also kill everything this program started, and what those started.
     pub children: bool,
-    pub action: Action,
-}
-
-/// What happens to a program when the VPN drops.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    #[default]
-    Kill,
-    /// Cut its internet with a firewall rule (Windows, through the helper).
-    Block,
 }
 
 impl Program {
@@ -166,7 +155,6 @@ impl Program {
             name: name.into(),
             enabled: true,
             children: false,
-            action: Action::Kill,
         }
     }
 }
@@ -182,8 +170,6 @@ enum ProgramFile {
         enabled: bool,
         #[serde(default)]
         children: bool,
-        #[serde(default)]
-        action: Action,
     },
 }
 
@@ -199,12 +185,10 @@ impl From<ProgramFile> for Program {
                 name,
                 enabled,
                 children,
-                action,
             } => Program {
                 name,
                 enabled,
                 children,
-                action,
             },
         }
     }
@@ -320,7 +304,6 @@ mod tests {
                 name: "*tele*".into(),
                 enabled: false,
                 children: true,
-                action: Action::Block,
             }],
             pinned: true,
             theme: "light".into(),
@@ -426,16 +409,6 @@ mod tests {
         std::fs::write(&path, r#"{"whitelist":["1.2.3.4"]}"#).unwrap();
         let cfg = load(&path).unwrap();
         assert_eq!((cfg.whitelist.len(), cfg.programs.len()), (1, 0));
-    }
-
-    #[test]
-    fn old_program_is_kill() {
-        let cfg: Config = serde_json::from_str(
-            r#"{"programs":[{"name":"a.exe","enabled":true,"children":false}]}"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.programs[0].action, Action::Kill);
-        assert!(!cfg.helper_offer_dismissed);
     }
 
     #[test]

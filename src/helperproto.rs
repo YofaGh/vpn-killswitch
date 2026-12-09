@@ -1,7 +1,6 @@
 //! What the app and the admin helper say to each other: one JSON object per line.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::path::PathBuf;
 
 /// Bumped only when a request or reply changes shape.
 pub const PROTOCOL: u32 = 1;
@@ -20,15 +19,6 @@ pub enum Request {
         pid: u32,
         names: Vec<String>,
     },
-    Block {
-        path: PathBuf,
-    },
-    /// Block the exe `pid` runs, for processes whose path the app can't read.
-    BlockPid {
-        pid: u32,
-    },
-    Unblock,
-    Blocked,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -42,7 +32,6 @@ pub struct Envelope {
 pub enum Reply {
     Hello { protocol: u32, version: String },
     Ok,
-    Blocked { paths: Vec<PathBuf> },
     Err { message: String },
 }
 
@@ -87,7 +76,6 @@ pub fn kill_allowed(t: &Target, client_session: u32, names: &[String]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn envelope_roundtrip() {
@@ -97,12 +85,6 @@ mod tests {
                 pid: 7,
                 names: vec!["telegram".into()],
             },
-            Request::Block {
-                path: PathBuf::from(r"C:\My Apps\Tele gram.exe"),
-            },
-            Request::BlockPid { pid: 9 },
-            Request::Unblock,
-            Request::Blocked,
         ];
         for request in all {
             let env = Envelope {
@@ -113,8 +95,8 @@ mod tests {
             assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'));
             assert_eq!(decode::<Envelope>(&line).unwrap(), env);
         }
-        let reply = Reply::Blocked {
-            paths: vec![PathBuf::from(r"C:\a.exe")],
+        let reply = Reply::Err {
+            message: "no".into(),
         };
         assert_eq!(decode::<Reply>(&encode(&reply)).unwrap(), reply);
         assert!(decode::<Reply>("not json").is_err());

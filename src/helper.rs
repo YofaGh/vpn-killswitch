@@ -1,7 +1,6 @@
-//! The admin helper: a LocalSystem service that kills and blocks for the app.
+//! The admin helper: a LocalSystem service that kills programs the app can't.
 //! The app installs it once (one UAC prompt) and asks it over a named pipe.
 
-use crate::firewall;
 use crate::helperproto::{
     EXE_NAME, Envelope, PIPE, PROTOCOL, Reply, Request, SERVICE, Target, decode, encode,
     kill_allowed,
@@ -47,7 +46,6 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
@@ -57,8 +55,7 @@ use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGet
 use windows_sys::core::PWSTR;
 
 const DISPLAY: &str = "VPN Kill Switch Helper";
-const DESCRIPTION: &str =
-    "Kills programs that run as admin and blocks internet access for VPN Kill Switch.";
+const DESCRIPTION: &str = "Kills programs that need admin rights for VPN Kill Switch.";
 /// SYSTEM full; signed-in users read and write but can't create pipe instances
 /// (0x12019b is read + write without FILE_CREATE_PIPE_INSTANCE), so they can't
 /// stand up a fake helper next to this one.
@@ -331,18 +328,6 @@ fn answer(line: &str, client_session: u32) -> Reply {
     let done = match env.request {
         Request::Hello => Ok(()),
         Request::Kill { pid, names } => kill(pid, &names, client_session),
-        Request::Block { path } => block(&path),
-        Request::BlockPid { pid } => open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
-            .and_then(|p| image_path(&p))
-            .ok_or_else(|| format!("Can't read the program of process {pid}"))
-            .and_then(|path| block(&path)),
-        Request::Unblock => firewall::unblock_all(),
-        Request::Blocked => {
-            return match firewall::blocked() {
-                Ok(paths) => Reply::Blocked { paths },
-                Err(message) => Reply::Err { message },
-            };
-        }
     };
     match done {
         Ok(()) => Reply::Ok,
@@ -414,42 +399,6 @@ fn kill(pid: u32, names: &[String], client_session: u32) -> Result<(), String> {
     kill_allowed(&target, client_session, names)?;
     if unsafe { TerminateProcess(process.0, 1) } == 0 {
         return Err(last_error(&format!("Killing {}", target.name)));
-    }
-    Ok(())
-}
-
-/// `\\?\C:\x` → `C:\x`; other verbatim forms (UNC) stay, and fail the drive check.
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.get(1..3) == Some(r":\") => PathBuf::from(rest),
-        _ => path,
-    }
-}
-
-fn system_root() -> PathBuf {
-    let mut buf = [0u16; 260];
-    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if len == 0 || len >= buf.len() {
-        return PathBuf::from(r"C:\Windows");
-    }
-    OsString::from_wide(&buf[..len]).into()
-}
-
-fn block(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() {
-        return Err(format!("{} is not a full path", path.display()));
-    }
-    // Resolve `..`, short names and links, so the system-folder check sees the real file.
-    let real = std::fs::canonicalize(path)
-        .map(strip_verbatim)
-        .map_err(|_| format!("{} does not exist", path.display()))?;
-    firewall::check_block_path(&real, &system_root(), |p: &Path| p.is_file())?;
-    let already = firewall::blocked()?
-        .iter()
-        .any(|p| p.as_os_str().eq_ignore_ascii_case(real.as_os_str()));
-    if !already {
-        firewall::block(&real)?;
     }
     Ok(())
 }
@@ -665,9 +614,6 @@ pub fn install() -> i32 {
 
 fn remove_service() -> Result<(), String> {
     let mut errors = Vec::new();
-    if let Err(e) = firewall::unblock_all() {
-        errors.push(e);
-    }
     match open_scm() {
         Ok(scm) => {
             if let Some(service) = open_service(&scm) {
@@ -689,7 +635,7 @@ fn remove_service() -> Result<(), String> {
     }
 }
 
-/// `--remove-helper`: lift every block, delete the service and its folder. Run elevated.
+/// `--remove-helper`: delete the service and its folder. Run elevated.
 pub fn remove() -> i32 {
     exit_code(remove_service())
 }
@@ -697,19 +643,6 @@ pub fn remove() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strips_verbatim_prefix() {
-        assert_eq!(
-            strip_verbatim(PathBuf::from(r"\\?\C:\Apps\Telegram.exe")),
-            PathBuf::from(r"C:\Apps\Telegram.exe")
-        );
-        // a UNC path keeps its prefix, so the drive check refuses it
-        assert_eq!(
-            strip_verbatim(PathBuf::from(r"\\?\UNC\srv\share\a.exe")),
-            PathBuf::from(r"\\?\UNC\srv\share\a.exe")
-        );
-    }
 
     #[test]
     fn helper_lines_answer() {
@@ -726,7 +659,10 @@ mod tests {
         ));
         let old = encode(&Envelope {
             protocol: 999,
-            request: Request::Blocked,
+            request: Request::Kill {
+                pid: 1,
+                names: vec!["telegram".into()],
+            },
         });
         assert_eq!(
             answer(&old, 1),
@@ -735,12 +671,18 @@ mod tests {
             }
         );
         assert!(matches!(answer("garbage", 1), Reply::Err { .. }));
-        let relative = encode(&Envelope {
+        // our own process isn't in the list: refused, not killed
+        let me = encode(&Envelope {
             protocol: PROTOCOL,
-            request: Request::Block {
-                path: "Telegram.exe".into(),
+            request: Request::Kill {
+                pid: std::process::id(),
+                names: vec!["telegram".into()],
             },
         });
-        assert!(matches!(answer(&relative, 1), Reply::Err { .. }));
+        let reply = answer(&me, session_of(std::process::id()).unwrap());
+        assert!(
+            matches!(&reply, Reply::Err { message } if message.contains("not in the program list")),
+            "{reply:?}"
+        );
     }
 }
